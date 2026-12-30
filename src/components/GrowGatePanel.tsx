@@ -35,6 +35,7 @@ import {
   type VisibilityLine,
 } from '@/lib/contacts/visibility-start';
 import { VisibilitySwitch } from '@/components/contacts/VisibilitySwitch';
+import { isKnowLinesLive } from '@/lib/trust/know-lines-live';
 import { VISIBILITY_SWITCH_COPY } from '@/components/contacts/visibility-switch-copy';
 import { visibilityStopMessage } from '@/components/contacts/visibility-stop-message';
 import { ADMIT_BLOCK_COPY, admitBlockedMessage } from '@/lib/trust/block-list-error';
@@ -463,6 +464,7 @@ function OneGate({ ownerFp, variant = 'grow', onClose, onAdmitted }: Props) {
           disabled={!canMove(vis) || busy !== 'no'}
           gateLine
           pending={isPendingStart(vis)}
+          linesLive={isKnowLinesLive()}
           saveError={visSaveError}
           onToggle={(next) => {
             lockInvalidatedSheet.current = false;

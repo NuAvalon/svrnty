@@ -357,6 +357,9 @@ export function knowLayerSource(read?: KnowPairsRead): KnowLayerSource {
  * Know chords from ties: one per pair whose two people are both in MY book, chord-eligible (not blocked) and not pending.
  * A person is matched by the full 64-hex id only, never by a prefix or a name. An id with ANY ineligible record, or with
  * two records, is out (fail closed). Nothing is inferred for a person I don't hold.
+ * WHO I HIDE FROM: somebody I keep my own lines private from, or whom I haven't answered for, gets no line at either end: who doesn't show doesn't look.
+ * The question is the edge's one bit, worked out from the stored answer (contact-edge.ts); a bit that isn't exactly false counts as hidden.
+ * A limit: this is this app's own rule. The other phone isn't told, so a changed app could still draw what it was sent.
  */
 export function knowTieChords(pairs: readonly KnowPair[], contacts: TrustEdge[]): WitnessedPeerChord[] {
   const out = new Set<string>();
@@ -365,7 +368,7 @@ export function knowTieChords(pairs: readonly KnowPair[], contacts: TrustEdge[])
   for (const c of contacts) {
     const id = canonicalPersonId(c.peer_fingerprint);
     if (id === null) continue;
-    if (byId.has(id) || !chordEligible(c) || blockedOf(c) || isPendingStar(c)) out.add(id); // per person
+    if (byId.has(id) || !chordEligible(c) || blockedOf(c) || isPendingStar(c) || c.per_contact_private !== false) out.add(id); // per person
     else byId.set(id, c);
   }
   const chords: WitnessedPeerChord[] = [];
@@ -380,6 +383,11 @@ export function knowTieChords(pairs: readonly KnowPair[], contacts: TrustEdge[])
     chords.push({ a: X.peer_fingerprint, b: Y.peer_fingerprint });
   }
   return chords;
+}
+
+/** Whether the map says that lines wait for my choice: only while Know's lines are drawn, and somebody on it is still without an answer. A private answer is an answer. */
+export function linesWaitForMyChoice(contacts: TrustEdge[], source: Pick<KnowLayerSource, 'live'>): boolean {
+  return source.live && contacts.some((c) => c.know_unanswered === true && chordEligible(c) && !isPendingStar(c));
 }
 
 /** THE switch: ties when live, the disclosed_circle path when dark. Nothing else picks the Know layer's source. */

@@ -13,7 +13,7 @@
 
 import { contactKeyFields, type KeySource } from './trust-recipe';
 import type { TrustEdge } from './types';
-import { readVisibility } from '@/lib/contacts/contact-visibility';
+import { awaitsKnowAnswer, readVisibility } from '@/lib/contacts/contact-visibility';
 
 /**
  * The ONE "is this edge trusted?" predicate (piece-1 ★★ TRUSTED-DEFINITION CONSISTENCY, Athena #158853).
@@ -117,6 +117,7 @@ export function contactRecordToEdge<T extends ContactProjectionSource>(c: T): Tr
     per_contact_private:
       !!(c.per_contact_private ?? share?.per_contact_private) ||
       (!projected && readVisibility(c.metadata) !== 'visible'),
+    know_unanswered: projected ? c.know_unanswered === true : awaitsKnowAnswer(c.metadata),
     // piece-2 trust tier: owner-local trust-PSI opt-in (mirrors open_visibility's share_settings storage).
     // Default false = fail-closed (trusting ≠ consenting to disclose that trust).
     trust_visibility: !!(

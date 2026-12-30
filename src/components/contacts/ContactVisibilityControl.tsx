@@ -6,7 +6,8 @@
 import { useEffect, useRef, useState } from 'react';
 import { emitContactChange, subscribeContactChanges } from '@/lib/contacts/contact-events';
 import type { Visibility } from '@/lib/contacts/contact-visibility';
-import { setContactVisibility, storedContactVisibility, storedHandLock } from '@/lib/contacts/set-contact-visibility';
+import { setContactVisibility, storedContactVisibility, storedHandLock, storedUnanswered } from '@/lib/contacts/set-contact-visibility';
+import { isKnowLinesLive } from '@/lib/trust/know-lines-live';
 import { VisibilitySwitch } from './VisibilitySwitch';
 import { SAVABLE_CONTACT_ID } from '@/lib/contacts/is-svrn-contact';
 import { assertBookOpens, UnreadableContactRows } from '@/lib/identity/client-store';
@@ -19,19 +20,20 @@ export interface ContactVisibilityControlProps {
   name: string;
 }
 
-type State = { read: 'pending' | 'ready' | 'error'; on: boolean; saveError: boolean; saving: boolean; locked: boolean };
-const PENDING: State = { read: 'pending', on: false, saveError: false, saving: false, locked: false };
-const stateOf = (stored: Visibility, saveError: boolean, locked: boolean): State => ({
+type State = { read: 'pending' | 'ready' | 'error'; on: boolean; saveError: boolean; saving: boolean; locked: boolean; unanswered: boolean };
+const PENDING: State = { read: 'pending', on: false, saveError: false, saving: false, locked: false, unanswered: false };
+const stateOf = (stored: Visibility, saveError: boolean, locked: boolean, unanswered = false): State => ({
   read: stored === 'unreadable' ? 'error' : 'ready',
   on: stored === 'visible',
   saveError,
   saving: false,
   locked,
+  unanswered,
 });
 /** What is stored, and whether the switch is held shut until the phones are linked ('unknown' is not locked: the unreadable state covers it). */
-const readBoth = async (ownerFp: string, contactFp: string): Promise<[Visibility, boolean]> => {
-  const [stored, lock] = await Promise.all([storedContactVisibility(ownerFp, contactFp), storedHandLock(ownerFp, contactFp)]);
-  return [stored, lock === 'locked'];
+const readBoth = async (ownerFp: string, contactFp: string): Promise<[Visibility, boolean, boolean]> => {
+  const [stored, lock, open] = await Promise.all([storedContactVisibility(ownerFp, contactFp), storedHandLock(ownerFp, contactFp), storedUnanswered(ownerFp, contactFp)]);
+  return [stored, lock === 'locked', open];
 };
 
 // The save accepts only one form of a contact's id (SAVABLE_CONTACT_ID). For any other form the switch could never save, so it isn't offered.
@@ -52,8 +54,8 @@ function OnePerson({ ownerFp, contactFp, name }: ContactVisibilityControlProps) 
   useEffect(() => {
     const load = async () => {
       const mine = ++turn.current;
-      const [stored, locked] = await readBoth(ownerFp, contactFp);
-      if (turn.current === mine) setVis((v) => stateOf(stored, v.saveError, locked));
+      const [stored, locked, unanswered] = await readBoth(ownerFp, contactFp);
+      if (turn.current === mine) setVis((v) => stateOf(stored, v.saveError, locked, unanswered));
     };
     void load();
     // Changed somewhere else (another tab, an import): read again. A save that is running reads back by itself.
@@ -77,8 +79,8 @@ function OnePerson({ ownerFp, contactFp, name }: ContactVisibilityControlProps) 
     } catch (err) {
       if (err instanceof UnreadableContactRows) setRefused(true); // the neutral line, never the error; nothing was written
       // Not saved, and only then does the screen say so. What is stored is read again, not assumed.
-      const [stored, locked] = await readBoth(ownerFp, contactFp);
-      after = stateOf(stored, true, locked);
+      const [stored, locked, unanswered] = await readBoth(ownerFp, contactFp);
+      after = stateOf(stored, true, locked, unanswered);
     }
     if (turn.current === mine) setVis(after);
     // The rest of the app holds its own copies of the book: tell it, before this control listens again.
@@ -95,6 +97,8 @@ function OnePerson({ ownerFp, contactFp, name }: ContactVisibilityControlProps) 
         disabled={vis.read === 'error' || vis.saving}
         showOffState={vis.read === 'ready'}
         lockedUntilLinked={vis.read === 'ready' && vis.locked}
+        linesLive={isKnowLinesLive()}
+        pending={isKnowLinesLive() && vis.read === 'ready' && vis.unanswered}
         saveError={vis.saveError && !refused}
         onToggle={(next) => void onToggle(next)}
       />

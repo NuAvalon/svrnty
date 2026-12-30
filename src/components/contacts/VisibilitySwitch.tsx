@@ -24,6 +24,8 @@ export interface VisibilitySwitchProps {
   pending?: boolean;
   /** Added by hand or from a card, and the phones aren't linked yet: the switch is held shut and HAND_LOCKED shows in place of OFF_STATE. */
   lockedUntilLinked?: boolean;
+  /** Know's lines are drawn in this app: the sentences say both ways. */
+  linesLive?: boolean;
 }
 
 export function VisibilitySwitch({
@@ -36,6 +38,7 @@ export function VisibilitySwitch({
   saveError = false,
   pending = false,
   lockedUntilLinked = false,
+  linesLive = false,
 }: VisibilitySwitchProps) {
   const helpId = useId();
   const label = visibilitySwitchFill(VISIBILITY_SWITCH_COPY.SWITCH_LABEL, name);
@@ -92,11 +95,12 @@ export function VisibilitySwitch({
         </p>
       ) : pending && !checked ? (
         <p data-testid="visibility-pending-start" style={{ margin: '6px 0 0', fontSize: 11, color: E.dim, lineHeight: 1.5 }}>
-          {visibilitySwitchFill(VISIBILITY_SWITCH_COPY.PENDING_START, name)}
+          {visibilitySwitchFill(linesLive ? VISIBILITY_SWITCH_COPY.PENDING_START_BOTH : VISIBILITY_SWITCH_COPY.PENDING_START, name)}
         </p>
       ) : showOffState && !checked ? (
         <p style={{ margin: '6px 0 0', fontSize: 11, color: E.dim, lineHeight: 1.5 }}>
           {visibilitySwitchFill(VISIBILITY_SWITCH_COPY.OFF_STATE, name)}
+          {linesLive ? <span data-testid="visibility-off-lines">{' '}{visibilitySwitchFill(VISIBILITY_SWITCH_COPY.OFF_LINES, name)}</span> : null}
         </p>
       ) : null}
       {saveError ? (
