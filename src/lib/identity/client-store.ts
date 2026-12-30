@@ -3055,11 +3055,13 @@ async function tidyIdentities(owner: string) {
   if (change.ops.length) await sealedCommit(await openDB(), [epochExpectOf(snap), ...change.expects], change.ops);
 }
 
-async function identityMap(owner: string, pins?: Expect[]) {
+async function identityMap(owner: string, pins?: Expect[], strict = false) {
   const entries = await readIdentities(owner, pins).catch(error => {
-    if (pins) throw error; // a commit cannot proceed without a compare
+    if (pins || strict) throw error; // a commit cannot proceed without a compare
     return null;
   });
+  // Strict: a list that is there but does not open or parse throws; no list at all is an empty one, as on the default road.
+  if (strict && entries === null) throw new Error('the identity list cannot be read');
   return new Map(entries?.map(entry => [entry.current_fp, entry]));
 }
 
@@ -8550,12 +8552,13 @@ async function freeIndexFor(owner: string, stored: Record<string, unknown>, next
   return { expects, ops: [...cleared, ...set] };
 }
 
-export async function getAllContacts(ownerFingerprint: string, pins?: Expect[], view: 'joined' | 'stored' = 'joined'): Promise<ContactRecord[]> {
+/** 'joined-strict' is 'joined' that throws when the identity list is there but can't be read, instead of leaving every DID out. */
+export async function getAllContacts(ownerFingerprint: string, pins?: Expect[], view: 'joined' | 'joined-strict' | 'stored' = 'joined'): Promise<ContactRecord[]> {
   const memory = _people;
   const recs = await rowsInUse(ownerFingerprint, await txGetByIndex<Record<string, unknown>>('contacts', 'owner', ownerFingerprint));
   if (pins) for (const raw of recs) pins.push({ store: 'contacts', key: String(raw.id), expected: raw });
   if (view === 'stored') return Promise.all(recs.map(decryptContactIfNeeded));
-  const identities = await identityMap(ownerFingerprint, pins);
+  const identities = await identityMap(ownerFingerprint, pins, view === 'joined-strict');
   return Promise.all(recs.map(raw => openContact(raw, identities, memory)));
 }
 

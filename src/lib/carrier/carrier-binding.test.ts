@@ -102,7 +102,7 @@ test('B2 the deposit opens, as Bob, to exactly the letter of the cell behind a f
   assert.ok(s.routeCalls[0].body.length > 0, 'the seal plans the letter itself');
 });
 
-test('B3 no deposit, a throw (the transport counts seal-error), when: no ML-KEM key, no recipient, no DID, keys unsettled, the hold check throws; never a classical seal', async () => {
+test('B3 no deposit, a throw (the transport counts seal-error), when: no ML-KEM key, no recipient, keys unsettled, the hold check throws; never a classical seal', async () => {
   const cell = cellOf(SMALL);
   const base = { publicKeyArmored: '', pqKemPublicKey: '', dids: ['did:svrnty:bob'] } as CarrierRecipient;
   const withBob = (r: Partial<CarrierRecipient>) => async () => ({ ...base, publicKeyArmored: bob.publicKeyArmored, pqKemPublicKey: bob.pqKemPublicKey, ...r }) as CarrierRecipient;
@@ -110,7 +110,6 @@ test('B3 no deposit, a throw (the transport counts seal-error), when: no ML-KEM 
     ['no ML-KEM key', { recipient: withBob({ pqKemPublicKey: undefined }) }],
     ['empty ML-KEM key', { recipient: withBob({ pqKemPublicKey: '' }) }],
     ['no recipient', { recipient: async () => null }],
-    ['no DID', { recipient: withBob({ dids: [] }) }],
     ['keys unsettled', { keysUnsettled: async (d) => d.map(() => true) }],
     ['one of two DIDs unsettled', { recipient: withBob({ dids: ['did:a', 'did:b'] }), keysUnsettled: async () => [false, true] }],
     ['hold check throws', { keysUnsettled: async () => { throw new Error('locked'); } }],
@@ -123,6 +122,28 @@ test('B3 no deposit, a throw (the transport counts seal-error), when: no ML-KEM 
   const ok = setup({ recipient: withBob({ dids: ['did:a', 'did:b'] }) });
   await ok.deps.sealForBox(cell, MBX);
   assert.deepEqual(ok.unsettledAsked, [['did:a', 'did:b']], 'control: every DID of the person is asked, once per seal');
+});
+
+test('B3b no DID on any row: the letter goes only when the four keys give exactly this person; the hold is not asked; an unread book throws', async () => {
+  const mine = (r: Partial<CarrierRecipient>) => async () => ({ publicKeyArmored: bob.publicKeyArmored, pqKemPublicKey: bob.pqKemPublicKey, pqSigPublicKey: bob.pqSigPublicKey, dids: [], ...r }) as CarrierRecipient;
+  const asBob = { peer: bob.fingerprint, sealed: cellOf(SMALL).sealed };
+  const ok = setup({ recipient: mine({}) });
+  const env = await ok.deps.sealForBox(asBob, MBX);
+  assert.ok(env.length > 0, 'no DID and the keys give this person: sealed');
+  assert.deepEqual(ok.unsettledAsked, [], 'no DID: the hold has nothing to be asked for');
+  const other = await mintHybridRecipient();
+  const cases: [string, Over, { peer: string; sealed: Uint8Array }][] = [
+    ["one person's keys under another's id", { recipient: mine({}) }, cellOf(SMALL)],
+    ['no ML-DSA key', { recipient: mine({ pqSigPublicKey: undefined }) }, asBob],
+    ["another person's ML-DSA key", { recipient: mine({ pqSigPublicKey: other.pqSigPublicKey }) }, asBob],
+    ["another person's ML-KEM key", { recipient: mine({ pqKemPublicKey: other.pqKemPublicKey }) }, asBob],
+    ['the book could not be read (the port throws)', { recipient: async () => { throw new Error('identity list unreadable'); } }, asBob],
+  ];
+  for (const [what, over, cell] of cases) {
+    const s = setup(over);
+    await assert.rejects(Promise.resolve(s.deps.sealForBox(cell, MBX)), /./, what);
+    assert.deepEqual(s.unsettledAsked, [], `${what}: nothing asked, nothing sealed`);
+  }
 });
 
 test('B4 two seals of one cell are two different envelopes (fresh seal and fresh frame each time)', async () => {

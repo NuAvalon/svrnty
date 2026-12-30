@@ -6,8 +6,10 @@
 //    planned again, and it is sealed only if that answer is v2 for the very box the transport handed. Never a route remembered from the first ask.
 //  • THE LETTER BEHIND THE GATE FRAME, SEALED FOR A v2 BOX: the letter of the cell, framed by the plan built for exactly those bytes, then sealForV2Box.
 //    HYBRID ONLY: no ML-KEM key = nothing sealed, never a classical seal.
-//  • THEIR KEYS AT EVERY SEAL: the hold is asked first, for every DID on the person's contact rows. Unsettled, a throw, a wrong answer, or no DID at all = nothing
-//    leaves (stricter than Know, which treats a person with no DID as settled).
+//  • THEIR KEYS AT EVERY SEAL: the hold is asked first, for every DID on the person's contact rows. Unsettled, a throw or a wrong answer = nothing leaves.
+//    NO DID on any row = settled, as Know reads it, but only when the person's four stored keys give exactly the cell's person id (without a DID that id IS
+//    the hash of those keys, so there is nothing newer to wait for). Keys that give another id = nothing leaves. The port must throw when it could not read
+//    the book or its identity list: an unread list would look like "no DID" for everybody, including a person whose key change waits.
 //  • THE SIZE: one fixed envelope length per class, measured over real seals; any other length throws. A seal longer than its class's size is not sent, so a
 //    changed seal is a refused send, never a silent undercount of the relay's budget.
 //  • Every refusal is a throw: the transport counts it ('seal-error', 'latch-error', 'route-error') and the cell waits. No throw carries a key or a letter.
@@ -18,17 +20,20 @@ import { sealForV2Box } from '../crypto/living-book-sleeve';
 import { routeV2Send, frameFromPlan, type RouteGate, type RoutePorts } from '../sync/v2-send-route';
 import type { CarrierTransportDeps } from './carrier-transport';
 import { encodeCarrierLetter } from './carrier-letter';
+import { derivedIdIfKeyMatches } from '../identity/fingerprint';
 
 /** The person as the owner's book holds them now: their keys and every DID on their contact rows. */
 export interface CarrierRecipient {
   publicKeyArmored: string;
   /** ML-KEM-1024 public key (base64). Absent or empty = nothing is sealed. */
   pqKemPublicKey?: string;
+  /** ML-DSA-87 public key (base64). With no DID it is one of the four keys that must give the person's id. */
+  pqSigPublicKey?: string;
   dids: readonly string[];
 }
 
 export interface CarrierBindingPorts {
-  /** The person read now, or null when they are not in the book. */
+  /** The person read now, or null when they are not in the book. Throws when the book or its identity list can't be read (never an empty dids for that). */
   recipient(peer: string): Promise<CarrierRecipient | null>;
   /** The store's latch; a throw is passed on (the transport counts latch-error and holds). */
   isLatched(peer: string): Promise<boolean>;
@@ -104,9 +109,13 @@ export function carrierTransportDepsFor(owner: string, p: CarrierBindingPorts): 
     async sealForBox(cell, box) {
       const to = await p.recipient(cell.peer);
       if (!to) throw new Error('not in the book');
-      if (to.dids.length === 0) throw new Error('no identity to ask the hold for');
-      const unsettled = await p.keysUnsettled(to.dids);
-      if (unsettled.length !== to.dids.length || unsettled.some((u) => u !== false)) throw new Error('keys not settled');
+      if (to.dids.length === 0) {
+        const id = await derivedIdIfKeyMatches(cell.peer, to.publicKeyArmored, { kem_public_key: to.pqKemPublicKey, sig_public_key: to.pqSigPublicKey });
+        if (id !== cell.peer) throw new Error('the keys do not give this person');
+      } else {
+        const unsettled = await p.keysUnsettled(to.dids);
+        if (unsettled.length !== to.dids.length || unsettled.some((u) => u !== false)) throw new Error('keys not settled');
+      }
       if (typeof to.pqKemPublicKey !== 'string' || to.pqKemPublicKey.length === 0) throw new Error('no ML-KEM key');
       const letter = encodeCarrierLetter(cell.sealed);
       const plan = await route({ owner, peer: cell.peer, body: letter, now: p.now(), gate: p.gate, ports: p.ports });
