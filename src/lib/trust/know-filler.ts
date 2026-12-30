@@ -128,11 +128,13 @@ export interface KnowFiller {
   repair(): Promise<void>;
   /** The marked viewers, for tests and for a screen that wants to say "still sending". */
   marked(): string[];
+  /** A run started elsewhere threw: mark the viewer for the next look; `ask` makes that run answer their ASK. Reads and sends nothing. */
+  owe(viewer: string, ask: boolean): void;
 }
 
 export function createKnowFiller(d: KnowFillerDeps): KnowFiller {
-  /** viewer -> looks to wait after a failed try, and looks left until the next. */
-  const marks = new Map<string, { wait: number; left: number }>();
+  /** viewer -> looks to wait after a failed try, looks left until the next, and whether that run owes an ASK its answer. */
+  const marks = new Map<string, { wait: number; left: number; ask?: boolean }>();
 
   const requireUnlocked = (): void => { if (!d.unlocked()) throw new KnowFillerLockedError(); };
 
@@ -140,11 +142,12 @@ export function createKnowFiller(d: KnowFillerDeps): KnowFiller {
   async function runOne(viewer: string, fresh: boolean, digest?: KnowDigestWindow): Promise<boolean> {
     let waiting: boolean;
     let ran = true;
-    try { waiting = (await (digest ? d.sender.run(viewer, { digest }) : d.sender.run(viewer))).waiting; } catch { waiting = true; ran = false; }
     const had = marks.get(viewer);
+    const run = digest ? d.sender.run(viewer, had?.ask ? { digest, ask: true } : { digest }) : had?.ask ? d.sender.run(viewer, { ask: true }) : d.sender.run(viewer);
+    try { waiting = (await run).waiting; } catch { waiting = true; ran = false; }
     if (!waiting) { marks.delete(viewer); return ran; }
     const wait = fresh || !had ? 1 : Math.min(had.wait * 2, KNOW_FILLER_MAX_WAIT_LOOKS);
-    marks.set(viewer, { wait, left: wait });
+    marks.set(viewer, had?.ask || marks.get(viewer)?.ask ? { wait, left: wait, ask: true } : { wait, left: wait });
     return ran;
   }
 
@@ -267,6 +270,11 @@ export function createKnowFiller(d: KnowFillerDeps): KnowFiller {
 
     marked() {
       return [...marks.keys()];
+    },
+
+    owe(viewer, ask) {
+      const had = marks.get(viewer);
+      marks.set(viewer, ask || had?.ask ? { wait: 1, left: 1, ask: true } : { wait: 1, left: 1 });
     },
   };
 }
