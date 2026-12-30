@@ -2,6 +2,7 @@
 // it into an empty page; it makes no request.
 import { createRoot, type Root } from 'react-dom/client';
 import { ContactVisibilityControl } from '@/components/contacts/ContactVisibilityControl';
+import { setKnowReportSource } from '@/lib/trust/know-report-view';
 import { book, releaseHeldReads, type FakeRow } from './visibility-fake-book';
 
 const OWNER = '0'.repeat(64);
@@ -34,6 +35,15 @@ function changedInAnotherTab(): void {
   channel.close();
 }
 
-const harness = { book, put, show, releaseHeldReads, changedInAnotherTab };
+/** Puts a run of Know behind the card, or takes it away (null): whom it counts as private because their choice can't be read, and with whom only linking again helps. */
+function knowRun(says: { unclear?: string[]; linkAgain?: string[] } | null): void {
+  setKnowReportSource(says && {
+    report: () => ({ bookUnreadable: false, leftOut: 0, unclear: says.unclear ?? [], stuck: null, noAnswers: false }),
+    linkAgain: async (peer) => (says.linkAgain ?? []).includes(peer),
+    onReport: () => () => {},
+  });
+}
+
+const harness = { book, put, show, releaseHeldReads, changedInAnotherTab, knowRun };
 export type VisibilityHarness = typeof harness;
 (window as unknown as { __vis: VisibilityHarness }).__vis = harness;

@@ -188,7 +188,7 @@ test('CA3 an unlock BEFORE the page starts the carrier is not missed; a second s
   await runs(ann);
   assert.equal(page.running(), ann.me);
   assert.equal(lm.asked(), 1, 'one host, one lock request');
-  assert.deepEqual(Object.keys(page).sort(), ['nudge', 'ring', 'running'], 'the runtime is not handed out');
+  assert.deepEqual(Object.keys(page).sort(), ['linkAgain', 'nudge', 'onReport', 'report', 'ring', 'running'], 'the runtime is not handed out');
 });
 
 test('CA4 a lock ends the run; an unlock of another identity starts a new one; a run kept from before is dead', async () => {

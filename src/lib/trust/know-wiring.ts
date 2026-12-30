@@ -322,6 +322,9 @@ export interface KnowSender {
 const KNOW_SEND_ROUNDS = 8;
 
 export function createKnowSender(d: KnowSenderDeps): KnowSender {
+  /** Viewers whose last plan had something to report. */
+  const toldCut = new Set<string>();
+  const toldUnreadable = new Set<string>();
   const running = new Map<string, { again: boolean; ask: boolean; digest: KnowDigestWindow | null; done: Promise<KnowRunEnd> }>();
 
   /** The stored letters, in order: each to the carrier, then cleared. Returns whether any went. */
@@ -371,8 +374,12 @@ export function createKnowSender(d: KnowSenderDeps): KnowSender {
       unreadable = book.filter((e) => knowAdmitted(e) && e.visibility === 'unreadable').map((e) => e.peer);
       return digest && knowDigestDue(knowDigestOffset(own.current.key, d.me, viewer), digest.since, digest.now) ? withDigest(planned.row) : planned.row;
     });
-    if (cut.length > 0) d.onCut?.(viewer, cut);
-    if (unreadable.length > 0) d.onUnreadable?.(viewer, unreadable);
+    // Told while there is something to tell, and once more when it is over, so that a standing report can end.
+    for (const [list, told, report] of [[cut, toldCut, d.onCut], [unreadable, toldUnreadable, d.onUnreadable]] as const) {
+      if (list.length === 0 && !told.has(viewer)) continue;
+      if (list.length > 0) told.add(viewer); else told.delete(viewer);
+      report?.(viewer, list);
+    }
   }
 
   /**
