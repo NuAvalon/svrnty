@@ -99,8 +99,9 @@ const restore = (v: VaultContents) => store.importVaultContentsReport(v, owner);
 const book = () => store.getAllContacts(owner);
 const read = async () => (await book()).find(r => r.name === 'bound')!;
 async function empty() {
-  const contacts = await book();
-  await store.commitExtra(async () => ({ expects: [], ops: [
+  const read: NonNullable<Parameters<typeof store.getAllContacts>[1]> = [];
+  const contacts = await store.getAllContacts(owner, read);
+  await store.commitExtra(async () => ({ expects: read.filter(e => e.store === 'contacts'), ops: [
     ...contacts.map(c => ({ store: 'contacts', delete: c.id })),
     { store: 'settings', delete: setting.settingKey(owner) },
     { store: 'settings', delete: 'contact_manifest:' + owner },

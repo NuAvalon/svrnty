@@ -23,7 +23,7 @@ import { generatePQKeypairBundle, uint8ToBase64 } from '@/lib/crypto/pq';
 import { encodeFirst, readFirst } from '@/lib/identity/identity-chain';
 import {
   initSessionKey, lockSession, storeKey, setActiveFingerprint, getContactByFingerprint, addContact, updateContact,
-  issueGatePass, setOutboundGatePass, setPairKey, recordFirstIdentity, createIdentityHoldPorts, createKnowTablePorts, blockLatchPortsFor,
+  issueGatePass, setOutboundGatePass, setPairKey, recordFirstIdentity, createIdentityHoldPorts, createKnowOwedPorts, createKnowTablePorts, createKnowViewerPorts, blockLatchPortsFor,
 } from '@/lib/identity/client-store';
 import { planHoldWrite, readHold, readHoldIndex, type HoldRecord } from '@/lib/identity/identity-hold-store';
 import { H2, start } from '@/lib/identity/identity-hold-test-kit';
@@ -82,6 +82,8 @@ beforeEach(async () => {
 });
 
 const NOT_LATCHED = async () => false;
+/** "Nothing owed" as the starting point: a missing mark means owed, so the first look would run everybody before the test begins. */
+const settled = async (owner: string) => { const p = createKnowOwedPorts(owner); const raw = await p.renew(await p.peek()); assert.ok(raw && await p.clear(raw), 'CONTROL (setup): nothing is owed'); };
 const entry = (peer: string): KnowBookEntry => ({ peer, linked: true, blocked: false, latched: false, visibility: 'visible' });
 let passes = 0;
 
@@ -191,6 +193,7 @@ const tablesTo = (w: World, to: string, from0: number) => w.relay.log.slice(from
  * The three phones are linked in pairs and the carriers' first contact is done. Nothing of Know is sent yet.
  */
 async function linked() {
+  await settled(A);
   const x = world();
   const { w, a, b, c } = x;
   await addContact(A, bea.card as never);
@@ -289,4 +292,29 @@ test(`FR5 a restart: Bea and Carol show each other to A by real letters; after a
   assert.deepEqual(next.pairs.read(), { state: 'ok', value: [[B, C].sort()] });
   assert.ok(seen.length > 0, 'CONTROL: the repair sent something');
   assert.ok(seen.every((x) => x === 'ok'), 'the lines came before the first letter');
+});
+
+test(`W10 the walk through the fill's own ports: a viewer whose letter is waiting is run first at the unlock, before any other viewer [${STORE}]`, { timeout: 300_000 }, async () => {
+  await linked();
+  lockSession(); await initSessionKey('session-pass');
+  // The viewer that the book reads LAST is the one whose letter waits: in book order she would run last, with the walk she runs first.
+  const reader: KnowFill = createKnowFill(A, { async send() { return { seq: BigInt(1) }; }, onDeliver() {}, onRowReset() {}, onPhoneAcked() {} });
+  const order = (await reader.book()).map((e) => e.peer).filter((p) => p === B || p === C);
+  assert.equal(order.length, 2, 'CONTROL: both are in the book');
+  const [early, late] = order;
+  // A first session's fill whose sends to the late one fail: her letter stays waiting on A's records; the early one's goes.
+  const first: KnowFill = createKnowFill(A, { async send(out) { if (out.peer === late) throw new Error('stopped'); return { seq: BigInt(1) }; }, onDeliver() {}, onRowReset() {}, onPhoneAcked() {} }, { pause: async () => {} });
+  await first.filler.nudge({ kind: 'shown' }).catch(() => {});
+  const waitingOf = async (p: string) => { const r = await createKnowViewerPorts(A).read(p); return r.state === 'read' ? r.row.pending.length : -1; };
+  assert.ok((await waitingOf(late)) > 0, 'CONTROL: a letter for the late one is waiting');
+  // The late one is hidden while no fill runs: the early one's table changes, so her run at the next unlock has a letter to send.
+  const row = (await getContactByFingerprint(A, late))!;
+  await updateContact(row.id, { metadata: applyVisibility(row.metadata, false) } as never);
+  lockSession(); await initSessionKey('session-pass');
+  const peers: string[] = [];
+  const next: KnowFill = createKnowFill(A, { async send(out) { peers.push(out.peer); return { seq: BigInt(peers.length) }; }, onDeliver() {}, onRowReset() {}, onPhoneAcked() {} }, { pause: async () => {} });
+  await next.filler.repair();
+  assert.equal(peers[0], late, 'the viewer with a letter waiting went first');
+  assert.equal(await waitingOf(late), 0, 'and her letter is no longer waiting');
+  assert.ok(peers.includes(early), 'CONTROL: the early one had a letter to send at the unlock');
 });
