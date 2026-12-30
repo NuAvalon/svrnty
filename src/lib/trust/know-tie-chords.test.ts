@@ -22,6 +22,7 @@ function edge(fp: string, extra: Record<string, unknown> = {}): TrustEdge {
     id: fp, peer_fingerprint: fp, peer_name: fp, peer_email: '', peer_public_key: '', trusted: false, trusted_since: null,
     last_interaction: '2026-01-01T00:00:00Z', decay_days: 730, trust_history: [], verification: { method: 'none', verified_at: null },
     mutual: { they_trust_me: null, last_sync: null, reciprocal: false }, tags: [], notes: '', connection_channels: [], added_at: '2026-01-01T00:00:00Z',
+    per_contact_private: false, // the bit the store's projection gives somebody I answered 'shown' for
     ...extra,
   } as unknown as TrustEdge;
 }
@@ -39,7 +40,7 @@ test('dark: the default source gives the old path, and a read never turns the sw
   assert.deepEqual(drawn(contacts, { live: false, pairs: [[ANN, CAT]] }), [`know:${ANN}|${BEN}`], 'dark ignores pairs passed in');
 });
 
-test('live: a tie between two of my contacts draws a Know line; my own visibility settings are not asked', () => {
+test('live: a tie between two of my contacts draws a Know line; the old visibility settings are not asked', () => {
   const contacts = [edge(ANN), edge(BEN, { open_visibility: false, metadata: { share_settings: { known_visibility: false } } }), edge(CAT)];
   assert.deepEqual(drawn(contacts, LIVE([[ANN, BEN]])), [`know:${ANN}|${BEN}`]);
   assert.deepEqual(drawn(contacts, DARK), [], 'control: the old path draws nothing for them');
@@ -117,8 +118,8 @@ test('[static] the switch is in one place, and the old Know reader is called onc
   const rel = (p: string) => p.slice(root.length + 1);
   const files = shipped();
   const readers = files.filter((p) => /isKnowLinesLive/.test(readFileSync(p, 'utf8'))).map(rel).sort();
-  // The trust map reads it for its layout memory only.
-  assert.deepEqual(readers, ['src/components/TrustMap.tsx', 'src/lib/claim-gates.ts', 'src/lib/trust/know-lines-live.ts', 'src/lib/trust/peer-trust-chords.ts']);
+  // The trust map reads it for its layout memory, the two screens with the visibility switch for the words under it.
+  assert.deepEqual(readers, ['src/components/GrowGatePanel.tsx', 'src/components/TrustMap.tsx', 'src/components/contacts/ContactVisibilityControl.tsx', 'src/lib/claim-gates.ts', 'src/lib/trust/know-lines-live.ts', 'src/lib/trust/peer-trust-chords.ts']);
   assert.deepEqual(files.filter((p) => /witnessedPeerKnowChords\s*\(/.test(readFileSync(p, 'utf8'))).map(rel), ['src/lib/trust/peer-trust-chords.ts']);
   const chords = readFileSync(join(root, 'src/lib/trust/peer-trust-chords.ts'), 'utf8');
   assert.equal((chords.match(/witnessedPeerKnowChords\(contacts, globals\)/g) ?? []).length, 1);

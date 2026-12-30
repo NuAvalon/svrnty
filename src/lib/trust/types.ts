@@ -94,6 +94,8 @@ export interface TrustEdge {
    * reveal set + allowed_senders projection. NEVER publish / PSI-sync (like open_visibility/blocked).
    */
   per_contact_private?: boolean;
+  /** Owner-local: I haven't answered yet whether this person is shown, and I could (contact-visibility.ts awaitsKnowAnswer). For the owner's own screen only; never sent. */
+  know_unanswered?: boolean;
   /**
    * TRUST-layer PSI opt-in (piece-2, trust tier). Owner-local intent: "I consent to reveal that I
    * trust this peer in mutual-trust discovery." Mirrors `open_visibility` (the KNOW-tier opt-in) but

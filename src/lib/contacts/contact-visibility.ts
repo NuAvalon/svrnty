@@ -140,6 +140,16 @@ export function readVisibility(metadata: unknown): Visibility {
   return answer === 'shown' ? 'visible' : answer === 'unreadable' ? 'unreadable' : 'hidden';
 }
 
+/** The owner hasn't answered for this person: never asked, or asked and left open. The old private mark is an answer. Somebody added by hand or from a card doesn't count,
+ *  because their switch may be held shut until the phones are linked, and nobody should be asked for a choice they can't make. Unreadable is not "unanswered". */
+export function awaitsKnowAnswer(metadata: unknown): boolean {
+  const now = readVisibility(metadata);
+  if (now !== 'hidden') return false;
+  if (storedPrivateFlag(metadata) === true || readKnowOrigin(metadata) === 'hand') return false;
+  const choice = readKnowChoice(metadata);
+  return choice === 'pending' || choice === 'unasked';
+}
+
 /** STRICT reader of what the other person's applied frames said. absent => unknown; exactly { shown: boolean, roll: u32, seq: u32 } => shown / hidden;
  *  anything else (extra key, wrong type, out of range) => unreadable. */
 export function readShowsMe(metadata: unknown): ShowsMe {

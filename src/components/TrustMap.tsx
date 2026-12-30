@@ -29,8 +29,9 @@ import {
   type TrustState,
 } from '@/lib/trust/trust-map-layout';
 import { withoutBlockedPeople } from '@/lib/trust/admit-person';
-import { knowLayerSource, witnessedPeerChords, type KnowPairsRead } from '@/lib/trust/peer-trust-chords';
+import { knowLayerSource, linesWaitForMyChoice, witnessedPeerChords, type KnowPairsRead } from '@/lib/trust/peer-trust-chords';
 import { isKnowLinesLive } from '@/lib/trust/know-lines-live';
+import { MAP_LINES_WAIT } from '@/components/contacts/visibility-switch-copy';
 import { graphKey, latticeChords, relaxGraphNodes, tagMembership } from '@/lib/trust/graph-forces';
 import { gateEdgeTransitiveSets, type HeldAffirmatives } from '@/lib/trust/held-affirmatives';
 import { isPiece2MutualBlockLive } from '@/lib/claim-gates';
@@ -895,6 +896,9 @@ export function TrustMap({
     <div style={shellStyle} data-testid="trust-map-shell" data-fullscreen={fullscreen ? '1' : '0'}>
       {linesWithheld && (
         <p role="status" data-testid="trust-map-lines-withheld" style={{ margin: '0 0 8px', fontSize: 13, lineHeight: 1.5 }}>{LINES_HIDDEN_LINE}</p>
+      )}
+      {!linesWithheld && linesWaitForMyChoice(visibleContacts, knowSource) && (
+        <p role="status" data-testid="trust-map-lines-wait" style={{ margin: '0 0 8px', fontSize: 13, lineHeight: 1.5 }}>{MAP_LINES_WAIT}</p>
       )}
       <div
         style={{

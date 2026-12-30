@@ -28,6 +28,10 @@ export const VISIBILITY_SWITCH_COPY = Object.freeze({
   CONTACT_REMOVED_ADMIT: 'Meanwhile, this person was removed from your contacts. Check the switch above, then tap Admit as Known.',
   /** In place of OFF_STATE (the Gate's Admit sheet) when the person would start pending: the owner has no default saved, or it can't be read, and has not tapped. Never "Private:". */
   PENDING_START: "You haven't chosen yet, so {name} can't show or introduce you until you do.",
+  /** PENDING_START while Know's lines are drawn: who doesn't show doesn't look, so it names both ways. */
+  PENDING_START_BOTH: "You haven't chosen yet, so {name} can't show or introduce you, and you don't see {name}'s lines, until you do.",
+  /** After OFF_STATE on the card, while Know's lines are drawn and the owner chose private. */
+  OFF_LINES: "You keep your lines private from {name}, so you don't see {name}'s lines either.",
   /** In the hand-add dialog, which has no switch: a person added by hand starts private and unanswered, whatever the default. Never "visible" on add, and nothing points to a control that could show them before they're connected. */
   HAND_ADD_STARTS_PRIVATE: "{name} starts private: not shown to anyone, and not introduced through you.",
   /** In the hand-add dialog, when the person is already a contact: nothing was added and nothing about them changed; the add never reaches their row. "This person", never
@@ -38,6 +42,9 @@ export const VISIBILITY_SWITCH_COPY = Object.freeze({
   /** In place of OFF_STATE on the card of a person added by hand or from a card whose phone isn't linked yet: the switch is held shut, and this says why. */
   HAND_LOCKED: '{name} stays private until your phones are linked. After that, you choose who sees them.',
 });
+
+/** On the trust map, while Know's lines are drawn and somebody on it is without an answer. No {name}: it is about everybody still open. */
+export const MAP_LINES_WAIT = "Choose who may see your lines. Until you do, you don't see your contacts' lines either.";
 
 /** Stands in for a name that would show nothing. A subject in most of the sentences above, so not "them". Never in quotes: it is our word, not theirs. */
 export const SWITCH_NAME_FALLBACK = 'this person';

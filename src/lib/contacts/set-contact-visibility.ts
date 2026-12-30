@@ -6,7 +6,7 @@
 //   3. bring the server's allowed list in line with the stored record (best effort: a failed call is paid by the next tick)
 import { getContactByFingerprint, isLinked } from '../identity/client-store';
 import { reconcileAllowedOnConsentChange } from '../sync/reconcile-allowed-hook';
-import { readKnowOrigin, readVisibility, type Visibility } from './contact-visibility';
+import { awaitsKnowAnswer, readKnowOrigin, readVisibility, type Visibility } from './contact-visibility';
 import { contactVisibilityFor } from './contact-visibility-bound';
 import { withSafetyWrite } from './safety-write';
 import { consentFromRecord, NO_CONSENT } from './share-settings-patch';
@@ -45,6 +45,16 @@ export async function storedContactVisibility(
     return row === null ? 'unreadable' : readVisibility(row.metadata);
   } catch {
     return 'unreadable';
+  }
+}
+
+/** Whether the owner hasn't answered for this person yet, for the card's sentence. A row that can't be read answers false: the screen's unreadable state covers it. Never rejects. */
+export async function storedUnanswered(ownerFp: string, contactFp: string, deps: Pick<SetContactVisibilityDeps, 'read'> = realDeps): Promise<boolean> {
+  try {
+    const row = await deps.read(ownerFp, contactFp);
+    return row !== null && awaitsKnowAnswer((row as { metadata?: unknown }).metadata);
+  } catch {
+    return false;
   }
 }
 
