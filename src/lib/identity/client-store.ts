@@ -43,7 +43,7 @@ import { parseOwedUpdatesRow, removeOwedPeople, type OwedUpdatesRow } from '../c
 import { isBeaconSeeds, type BeaconSeeds } from './beacon-seeds';
 import { isBeaconKeyRecord, newBeaconKeyRecord, type BeaconKeyRecord } from './beacon-key-record';
 import { parseCarriedSuppression, refusedPersonsWithoutRow } from '../trust/suppression-carry';
-import { type ExactLatch, createBeaconStore, createBeaconLatch, beaconRowPrefixes, beaconRowAad, isPairRecord, type BeaconKV, type Sealer } from '../trust/beacon-ports';
+import { type ExactLatch, BeaconRowShapeError, createBeaconStore, createBeaconLatch, beaconRowPrefixes, beaconRowAad, isPairRecord, type BeaconKV, type Sealer } from '../trust/beacon-ports';
 import { createKnowSessionStore, type KnowKV, type KnowSealer, type KnowRecord, type KnowSessionStore } from '../trust/know-session-store';
 import { createSealedKnowTableStore, type KnowTableStore } from '../trust/know-table-store';
 import { KNOW_VIEWER_COUNT_FAMILY, createSealedKnowViewerStore, knowViewerCleanRow, knowViewerClearPass, knowViewerLeave, knowViewerPassStart, knowViewerRowKeys, knowViewerSendRows, type KnowViewerLeaveDeps, type KnowViewerSend, type KnowViewerStore } from '../trust/know-viewer-store';
@@ -1567,10 +1567,27 @@ export async function isPeerLatched(
 export async function isPeerLatchedAnySource(
   ownerFingerprint: string,
   peer: string,
-  ports: { pairIdFor: (durableId: string) => Promise<string>; kindOf: (pairId: string) => Promise<unknown> } = latchReadPorts(ownerFingerprint),
+  ports: { pairIdFor: (durableId: string) => Promise<string>; exactKindOf: (pairId: string, source: 'local' | 'remote') => Promise<unknown> } = latchReadPorts(ownerFingerprint),
+  unlocked: () => boolean = isSessionUnlocked,
 ): Promise<boolean> {
   if (typeof peer !== 'string' || !CANONICAL_PEER_ID.test(peer)) throw new Error('not a canonical person id; the latch is not looked up loosely');
-  return (await ports.kindOf(await ports.pairIdFor(peer))) !== null;
+  // Each side is read EXACTLY: a row that doesn't open is 'unreadable' and throws, a failed store read throws. The send gate (isPeerLatched) reads
+  // loosely instead, where 'removed' is the safe answer to a doubt; here a doubt must not pass for a latch, or Know forgets a person on one bad read.
+  // One certain latch settles it: a side that didn't open can't make a latched person less latched. Only with no certain side does a row
+  // that didn't open throw, and then the session is asked first: a locked session opens nothing, so that is the lock, not this row.
+  const pairId = await ports.pairIdFor(peer);
+  let latched = false;
+  let unreadable = false;
+  for (const source of ['local', 'remote'] as const) {
+    const kind = await ports.exactKindOf(pairId, source);
+    if (kind === 'unreadable') unreadable = true;
+    else if (kind !== null) latched = true;
+  }
+  if (!latched && unreadable) {
+    if (!unlocked()) throw new AtRestLockedError('latch');
+    throw new LatchUnreadableError();
+  }
+  return latched;
 }
 
 /** Each contact's durable id and whether it is BLOCKED, by the same rule admitContact applies everywhere else (the blocked flag, top level or in metadata). */
@@ -9466,6 +9483,13 @@ export class AtRestLockedError extends Error {
     this.name = 'AtRestLockedError';
   }
 }
+/** A latch row is there and doesn't open while the session is unlocked: THIS person's row is damaged (not a lock, not a store fault). */
+export class LatchUnreadableError extends Error {
+  constructor() {
+    super('the latch cannot be read');
+    this.name = 'LatchUnreadableError';
+  }
+}
 export class AtRestUnreadableError extends Error {
   constructor(store: string) {
     super(`at-rest store "${store}" is present but unreadable`);
@@ -11405,7 +11429,7 @@ function beaconSettingsKV(view: IndexView, snapshot: () => SessionSnapshot): Bea
       const row = await txGet<{ key: string; value: unknown }>('settings', key);
       await view.check();
       if (!row) return undefined;
-      if (typeof row.value !== 'string') throw new Error('beacon kv: a stored row is not readable');
+      if (typeof row.value !== 'string') throw new BeaconRowShapeError();
       return row.value;
     },
     async swap(key, expected, next) {
@@ -12176,9 +12200,13 @@ async function migrateIndexKeysOnUnlock(): Promise<void> {
 }
 
 /** The send gate's and the trust read's default ports: one view per call, so the pair id and the latch read cannot straddle a migration. */
-function latchReadPorts(ownerFingerprint: string): { pairIdFor: (durableId: string) => Promise<string>; kindOf: (pairId: string, source?: 'local' | 'remote') => Promise<unknown> } {
+function latchReadPorts(ownerFingerprint: string): {
+  pairIdFor: (durableId: string) => Promise<string>;
+  kindOf: (pairId: string, source?: 'local' | 'remote') => Promise<unknown>;
+  exactKindOf: (pairId: string, source: 'local' | 'remote') => Promise<unknown>;
+} {
   const ports = createBeaconPorts(ownerFingerprint);
-  return { pairIdFor: ports.pairIdFor, kindOf: (pairId, source) => ports.latch.kindOf(pairId, source) };
+  return { pairIdFor: ports.pairIdFor, kindOf: (pairId, source) => ports.latch.kindOf(pairId, source), exactKindOf: (pairId, source) => ports.latch.exactKindOf(pairId, source) };
 }
 
 

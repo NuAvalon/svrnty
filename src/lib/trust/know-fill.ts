@@ -7,7 +7,8 @@
 //  - The book is the contacts as stored now, one entry per person id (64 lower-case hex). A row with any other id gets no entry,
 //    so that person gets no Know letter and is in nobody's table. Two rows with one id count as one person with the stricter
 //    answer of each kind. linked is linkedOrThrow, never isLinked: a read that fails must fail the whole book, never read as
-//    "not linked" (which would empty a place for a storage fault).
+//    "not linked" (which would empty a place for a storage fault). One exception: a latch row that is there and doesn't open while
+//    unlocked darkens only that person (latched), keeps the row and is told through onLatchUnreadable.
 //  - blocked is per PERSON (a twin row of a blocked person reads blocked too), the rule the rest of the app uses.
 //  - A key is unsettled when the identity hold has a waiting or unreadable record for the person's identity. A contact with no
 //    identity on its row can have no record: settled. Somebody who is not in the book at all: unsettled (nothing is sent, nothing
@@ -54,7 +55,7 @@ import { createCarrierKeys } from '@/lib/carrier/carrier-keys';
 import { readVisibility } from '@/lib/contacts/contact-visibility';
 import {
   createCarrierKeyPorts, createKnowClockPorts, createKnowTablePorts, createKnowViewerPorts, getAllContacts, isPeerLatchedAnySource, isSessionUnlocked,
-  knowSharedReadStamp, linkedOrThrow, linkedPortsForMany, onSessionLock, sendKnowViewerRows,
+  knowSharedReadStamp, LatchUnreadableError, linkedOrThrow, linkedPortsForMany, onSessionLock, sendKnowViewerRows,
 } from '@/lib/identity/client-store';
 import { keysUnsettled } from '@/lib/identity/identity-hold-reader';
 import { blockedPersonIndex } from './admit-person';
@@ -80,6 +81,8 @@ export interface KnowFillOptions {
   onCut?(viewer: string, cut: readonly string[]): void;
   /** Contacts whose own setting could not be understood at a plan and so count as hidden. */
   onUnreadable?(viewer: string, contacts: readonly string[]): void;
+  /** A contact whose latch row is there and doesn't open: they get no Know and are in nobody's table until it is rewritten. Told at every read. */
+  onLatchUnreadable?(contact: string): void;
   /** Yields between two slices of the unlock repair. Default: the next task. */
   pause?(): Promise<void>;
   now?(): number;
@@ -141,7 +144,7 @@ async function readRows(owner: string): Promise<Map<string, Row>> {
  * The whole book in one pass: the rows, each person's link and latch, and the hold asked ONCE for every identity in the book. A plan
  * reads this once and takes every answer from it, so the cost of a plan grows with the book and not with its square.
  */
-async function readPeople(owner: string): Promise<Map<string, Person>> {
+async function readPeople(owner: string, onLatchUnreadable?: (contact: string) => void): Promise<Map<string, Person>> {
   const rows = await readRows(owner);
   const dids = [...new Set([...rows.values()].flatMap((r) => r.dids))];
   const waits = new Set<string>();
@@ -150,8 +153,19 @@ async function readPeople(owner: string): Promise<Map<string, Person>> {
   // One set of ports for this pass: the two pass lists are opened once for the whole book, and each person's latch once (the link asks it, then the line below).
   const ports = linkedPortsForMany(owner);
   for (const [peer, r] of rows) {
-    const linked = await linkedOrThrow(owner, peer, ports);
-    const latched = await ports.latched(peer);
+    // One person's latch row that doesn't open (the session unlocked, so it is that row) darkens only them: not linked and latched, so no
+    // viewer and in nobody's table; the row is kept and the owner told. A lock or a store fault still fails the whole book.
+    let linked: boolean;
+    let latched: boolean;
+    try {
+      linked = await linkedOrThrow(owner, peer, ports);
+      latched = await ports.latched(peer);
+    } catch (e) {
+      if (!(e instanceof LatchUnreadableError)) throw e;
+      linked = false;
+      latched = true;
+      onLatchUnreadable?.(peer);
+    }
     people.set(peer, { entry: { peer, linked, blocked: r.blocked, latched, visibility: r.visibility }, dids: r.dids, unsettled: r.dids.some((d) => waits.has(d)) });
   }
   return people;
@@ -192,7 +206,7 @@ export function createKnowFill(owner: string, carrier: KnowFillCarrier, opts: Kn
   const now = opts.now ?? (() => Date.now());
   const readBook = async (): Promise<Map<string, Person>> => {
     await opts.onRead?.('book'); // awaited, so a test can put a write between the stamp and the read
-    return readPeople(owner);
+    return readPeople(owner, opts.onLatchUnreadable);
   };
   const book = async (): Promise<KnowBookEntry[]> => [...(await readBook()).values()].map((p) => p.entry);
 
