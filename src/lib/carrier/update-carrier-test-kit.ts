@@ -50,7 +50,7 @@ export function world(holdMs = 30 * DAY) {
   /** Phones whose key reads throw (the vault restore has not finished). */
   const keysLocked = new Set<string>();
   /** seeded = both directions already share EPOCH (no markers); unseeded = a phone meeting contacts for the first time. */
-  function phone(me: string, now: () => number, g: () => number = () => 0, seeded = true, restart = false) {
+  function phone(me: string, now: () => number, g: () => number = () => 0, seeded = true, restart = false, diesWithSet?: string[]) {
     // restart = the same phone's stored state under a new carrier (an app restart)
     const sealed = !restart && SEALED ? sealedSide(ownerOf(me)) : null;
     const store = restart ? stores.get(me)! : sealed ? serialized(sealed.store) : memoryCarrierStore();
@@ -90,6 +90,7 @@ export function world(holdMs = 30 * DAY) {
     };
     stores.set(me, store);
     devices.set(me, device);
+    if (diesWithSet) deps.diesWithSet = diesWithSet; // tags that end with their key set, as the host passes for Know
     const c = createUpdateCarrier(deps);
     const log: { peer: string; seq: bigint; body: string }[] = [];
     delivered.set(me, log);

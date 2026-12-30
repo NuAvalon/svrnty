@@ -87,6 +87,9 @@ function makeParts(owner: string, transport: CarrierTransport, guard: CarrierGua
   const stores = { store: guard(raw.store), device: guard(raw.device), repairs: guard(raw.repairs) };
   const carrier = guard(createUpdateCarrier({
     me: owner,
+    // Know's letters die with their key set: after a new pair key the moved ones would apply an old table again (a hidden tie lit again);
+    // the plan that sees the new key (keyMark) sends a whole table instead.
+    diesWithSet: [KNOW_FEATURE, KNOW_FULL_FEATURE],
     keys: createCarrierKeys(createCarrierKeyPorts(owner)), // the plain list, which throws when it can't tell; never the fill's guarded one (no-keys-answer.test.ts)
     transport,
     store: stores.store,

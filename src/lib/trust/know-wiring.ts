@@ -17,9 +17,10 @@
 //  - No pair key for the viewer = nothing is computed and nothing is sent.
 //  - A table holds KNOW_WIRED_TABLE_PLACES places. With more shown contacts than that, the rest are left out and reported (onCut).
 //  - A contact whose key list can't be read keeps the places it had ('unreadable'), never "no sets".
-//  - The stored letters go first, in order, each in the class the plan named, and each is cleared only after the carrier has recorded
-//    it. If the app stops in between, the stored bytes go again at the next run, never a new plan over them: the receiver takes a
-//    letter twice without harm.
+//  - The plan goes first, then the stored letters, in order, each in the class the plan named, each cleared only after the carrier has
+//    recorded it. The plan's commit cleans the row of anybody removed meanwhile and drops a waiting FULL or SMALL that carries somebody
+//    hidden meanwhile (a FULL is owed then). Otherwise a stop's stored bytes go again unchanged: the receiver takes a letter twice
+//    without harm. With no usable key for the viewer nothing leaves in that run, and the letters wait.
 //  - After every clear the viewer is planned AGAIN, in the same run, until the plan returns no letter. So a hide made while a letter
 //    waited goes out right behind it, as a break letter. Between the two the viewer's app holds the slot.
 //  - Every letter goes with a ref, so all of them have one form on the wire; the listener for the acks is registered before the first.
@@ -47,6 +48,7 @@
 // built. The ASK count is kept by the caller's budget; the default one lives in memory and starts again with the app.
 
 import { bytesToHex } from '@noble/hashes/utils.js';
+import { pairKeyId } from '@/lib/carrier/update-seal';
 import type { CarrierIncoming, CarrierKeySets, UpdateCarrier } from '@/lib/carrier/update-carrier';
 import { KNOW_SLOT_BYTES } from './know-slot';
 import type { KnowContactSets } from './know-slot-sets';
@@ -370,16 +372,31 @@ export function createKnowSender(d: KnowSenderDeps): KnowSender {
     return true;
   }
 
-  async function plan(viewer: string, ask: boolean, digest: KnowDigestWindow | null): Promise<void> {
+  /** Returns noKey (nothing may leave: the waiting letters stay) and whether letters then wait. */
+  async function plan(viewer: string, ask: boolean, digest: KnowDigestWindow | null): Promise<{ noKey: boolean; waiting: boolean }> {
+    let noKey = false;
+    let waiting = false;
     let cut: readonly string[] = [];
     let unreadable: readonly string[] = [];
-    await d.sendRows(viewer, async (row) => {
+    await d.sendRows(viewer, async (given) => {
+      let row = given;
+      noKey = false; // a commit that lost runs this again: nothing of the try before may stay
+      waiting = false;
       const book = await d.book(viewer); // throws when the book can't be read at all: then nothing is planned
       const to = book.find((e) => e.peer === viewer);
       if (!knowAdmitted(to)) return null; // not linked, blocked or latched: no row, no letter
       const showsOthers = knowShown(to); // a private viewer's table holds padding only
       const own = await d.keySets(viewer, viewer);
-      if (!own || own.current === null) return row; // no pair key: nothing computed, nothing sent
+      if (!own || own.current === null) { // no usable key: nothing computed, and nothing waiting leaves in this run (A4)
+        noKey = true;
+        waiting = !!row && row.pending.length > 0;
+        return row;
+      }
+      // Sent under another pair key (or before the mark was kept): nothing old survives. The carrier dropped the letters of the old key,
+      // so every waiting letter goes and a FULL is owed; the Trust field and the day's answers stay.
+      const keyMark = pairKeyId(own.current.key);
+      const fieldUnknown = !!row && row.keyMark !== keyMark;
+      if (row && fieldUnknown) row = { ...row, pending: [], fullOwed: true };
       // The table this wiring sends holds KNOW_WIRED_TABLE_PLACES places. More shown contacts than that: the first by fingerprint keep
       // their place (the same ones at every plan, so no place changes hands), the rest are left out and the owner's app says so.
       const shown = showsOthers ? book.filter((e) => e.peer !== viewer && knowShown(e)).map((e) => e.peer).sort() : [];
@@ -397,11 +414,12 @@ export function createKnowSender(d: KnowSenderDeps): KnowSender {
       }
       const tf = await d.trustField(viewer);
       const planned = planKnowViewer({
-        row, myFp: d.me, viewerFp: viewer, contacts, trustField: tf.field, trustBreak: tf.isBreak, ask, now: d.now(), random: d.random,
+        row, myFp: d.me, viewerFp: viewer, contacts, trustField: tf.field, trustBreak: tf.isBreak, fieldUnknown, ask, now: d.now(), random: d.random,
       });
       cut = [...left, ...planned.cut];
       unreadable = book.filter((e) => knowAdmitted(e) && e.visibility === 'unreadable').map((e) => e.peer);
-      return digest && knowDigestDue(knowDigestOffset(own.current.key, d.me, viewer), digest.since, digest.now) ? withDigest(planned.row) : planned.row;
+      const next = { ...planned.row, keyMark };
+      return digest && knowDigestDue(knowDigestOffset(own.current.key, d.me, viewer), digest.since, digest.now) ? withDigest(next) : next;
     });
     // Told while there is something to tell, and once more when it is over, so that a standing report can end.
     for (const [list, told, report] of [[cut, toldCut, d.onCut], [unreadable, toldUnreadable, d.onUnreadable]] as const) {
@@ -409,6 +427,7 @@ export function createKnowSender(d: KnowSenderDeps): KnowSender {
       if (list.length > 0) told.add(viewer); else told.delete(viewer);
       report?.(viewer, list);
     }
+    return { noKey, waiting };
   }
 
   /**
@@ -417,19 +436,21 @@ export function createKnowSender(d: KnowSenderDeps): KnowSender {
    * still goes after it. The digest is of the table as it stands after this plan, an empty one too: a lost withdrawal is what it finds.
    */
   function withDigest(row: KnowViewerRow): KnowViewerRow {
-    if (row.pending.some((p) => p.carrierClass === 'bulk' || p.bytes[0] === 1)) return row;
+    // Not while a FULL is owed either: the stored table may be one the viewer never got (a waiting letter was dropped).
+    if (row.fullOwed || row.pending.some((p) => p.carrierClass === 'bulk' || p.bytes[0] === 1)) return row;
     let digest: Uint8Array;
     try { digest = knowTableDigest(row.table); } catch { return row; } // our own table can't be read: the next FULL mends it, no digest of it
     const letter = { batchId: bytesToHex(d.random.bytes(16)), carrierClass: 'letter' as const, bytes: packKnowLetter({ kind: 4, field: row.field, digest }), breakKind: false };
     return { ...row, pending: [...row.pending, letter] };
   }
 
-  /** Returns whether it stopped at the round limit (a letter may still wait). */
+  /** Returns whether a letter may still wait: the round limit, or no usable key while letters wait. */
   async function once(viewer: string, ask: boolean, digest: KnowDigestWindow | null): Promise<boolean> {
-    // What a stop left behind goes first, then the plan; after every clear the plan runs again until it has no letter.
-    await sendPending(viewer);
+    // The plan goes first, then what waits: its commit cleans the row of anybody removed meanwhile and drops waiting tables that carry
+    // somebody hidden meanwhile, so what a stop left behind never leaves past them. After every clear the plan runs again.
     for (let round = 0; round < KNOW_SEND_ROUNDS; round++) {
-      await plan(viewer, ask && round === 0, round === 0 ? digest : null);
+      const p = await plan(viewer, ask && round === 0, round === 0 ? digest : null);
+      if (p.noKey) return p.waiting;
       if (!(await sendPending(viewer))) return false;
     }
     return true;

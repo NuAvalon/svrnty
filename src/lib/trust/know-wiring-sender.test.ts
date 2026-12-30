@@ -263,22 +263,35 @@ test('a key list that cannot be read keeps the contact\'s place; it is never rea
   assert.ok(holds(w.viewerTable(), slotFor(A)));
 });
 
-test('a stop between the store and the carrier: the stored bytes go again first, never a new plan over them', async () => {
+test('a stop between the store and the carrier, nothing changed meanwhile: the stored bytes go again, never a new plan over them', async () => {
   const w = await world();
   let fail = true;
   w.state.onSend = () => { if (fail) throw new Error('stopped'); };
   await assert.rejects(w.sender.run(V), /stopped/);
   const waiting = await w.rowOf(V);
   assert.equal(waiting?.pending.length, 1);
-  // The book changes while the letter waits.
+  fail = false;
+  await w.sender.run(V);
+  assert.equal(w.sent.length, 1);
+  assert.equal(digest(w.sent[0].body), digest(waiting!.pending[0].bytes), 'the same bytes');
+  assert.equal(w.sent[0].ref, waiting!.pending[0].batchId, 'under the same id');
+  assert.equal((await w.rowOf(V))?.pending.length, 0);
+});
+
+test('a stop between the store and the carrier, a contact hidden meanwhile: the stored table is dropped and a whole table without them goes', async () => {
+  // This rule changed: the stored letter used to go first and still held the contact hidden meanwhile, the hide behind it.
+  const w = await world();
+  let fail = true;
+  w.state.onSend = () => { if (fail) throw new Error('stopped'); };
+  await assert.rejects(w.sender.run(V), /stopped/);
+  const waiting = await w.rowOf(V);
+  assert.equal(waiting?.pending.length, 1);
   w.book.set(A, entry(A, { visibility: 'hidden' }));
   fail = false;
   await w.sender.run(V);
-  assert.equal(digest(w.sent[0].body), digest(waiting!.pending[0].bytes), 'the same bytes');
-  assert.equal(w.sent[0].ref, waiting!.pending[0].batchId);
-  assert.ok(holds(w.sent[0].body, slotFor(A)), 'the stored letter still holds the contact hidden meanwhile');
-  assert.equal(w.sent.length, 2, 'and the hide follows in the same run');
-  assert.deepEqual([w.sent[1].kind, w.sent[1].breakKind], ['letter', true]);
+  assert.ok(w.sent.every((o) => !holds(o.body, slotFor(A))), 'no letter that left holds the contact hidden meanwhile');
+  assert.ok(w.sent.every((o) => o.ref !== waiting!.pending[0].batchId), 'the stored letter did not go');
+  assert.deepEqual([w.sent.at(-1)!.kind, w.sent.at(-1)!.breakKind], ['bulk', true], 'a whole table goes, as a hide');
   assert.ok(!holds(w.viewerTable(), slotFor(A)));
   assert.equal((await w.rowOf(V))?.pending.length, 0);
 });

@@ -47,13 +47,13 @@ export interface KnowViewerStore {
 export interface KnowGone { person: string; at: number }
 
 type Stored = {
-  v: 2; state: string; table: string; padKey: string; field: string;
+  v: 3; state: string; table: string; padKey: string; field: string; keyMark: string;
   pending: { batchId: string; carrierClass: 'letter' | 'bulk'; bytes: string; breakKind: boolean }[];
   askAnswers: number[]; askOwed: boolean; fullOwed: boolean;
   /** The counter's n when this row was last made or cleaned. */
   clean: number;
 };
-const NAMES = ['v', 'state', 'table', 'padKey', 'field', 'pending', 'askAnswers', 'askOwed', 'fullOwed', 'clean'];
+const NAMES = ['v', 'state', 'table', 'padKey', 'field', 'keyMark', 'pending', 'askAnswers', 'askOwed', 'fullOwed', 'clean']; // v 3: a v 2 row (no keyMark) reads as none, so the viewer gets one FULL
 
 class Unreadable extends Error {}
 
@@ -67,14 +67,14 @@ const count = (v: unknown): v is number => Number.isSafeInteger(v) && (v as numb
 
 function toStored(row: KnowViewerRow, clean: number): Stored {
   return {
-    v: 2, state: bytesToHex(encodeKnowViewerState(row.state)), table: bytesToHex(row.table), padKey: bytesToHex(row.padKey), field: bytesToHex(row.field),
+    v: 3, state: bytesToHex(encodeKnowViewerState(row.state)), table: bytesToHex(row.table), padKey: bytesToHex(row.padKey), field: bytesToHex(row.field), keyMark: row.keyMark ?? '',
     pending: row.pending.map((p) => ({ batchId: p.batchId, carrierClass: p.carrierClass, bytes: bytesToHex(p.bytes), breakKind: p.breakKind })),
     askAnswers: row.askAnswers.slice(), askOwed: row.askOwed, fullOwed: row.fullOwed, clean,
   };
 }
 
 function fromStored(value: unknown): { row: KnowViewerRow; clean: number } {
-  if (!fields(value, NAMES) || value.v !== 2 || !hex(value.state) || !hex(value.table) || !hex(value.padKey) || !hex(value.field) || !count(value.clean)) throw new Unreadable();
+  if (!fields(value, NAMES) || value.v !== 3 || typeof value.keyMark !== 'string' || !hex(value.state) || !hex(value.table) || !hex(value.padKey) || !hex(value.field) || !count(value.clean)) throw new Unreadable();
   if (!Array.isArray(value.pending) || !Array.isArray(value.askAnswers) || typeof value.askOwed !== 'boolean' || typeof value.fullOwed !== 'boolean') throw new Unreadable();
   try {
     const state = decodeKnowViewerState(hexToBytes(value.state));
@@ -90,7 +90,7 @@ function fromStored(value: unknown): { row: KnowViewerRow; clean: number } {
       return { batchId: p.batchId, carrierClass: p.carrierClass, bytes: hexToBytes(p.bytes), breakKind: p.breakKind };
     });
     if (!value.askAnswers.every((t) => typeof t === 'number' && Number.isSafeInteger(t))) throw new Unreadable();
-    const row = { state, table, padKey, field, pending, askAnswers: value.askAnswers as number[], askOwed: value.askOwed, fullOwed: value.fullOwed };
+    const row = { state, table, padKey, field, pending, askAnswers: value.askAnswers as number[], askOwed: value.askOwed, fullOwed: value.fullOwed, ...(value.keyMark ? { keyMark: value.keyMark } : {}) };
     return { row, clean: value.clean };
   } catch {
     throw new Unreadable();
