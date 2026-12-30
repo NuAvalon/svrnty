@@ -6,6 +6,8 @@ import type { KnowReport } from '@/lib/trust/carrier-reports';
 export const KNOW_RUN_COPY = Object.freeze({
   /** Above the trust map. The second sentence is the point: "hidden" isn't true at the other end yet. */
   BOOK_UNREADABLE: "Your lines can't be sent right now: this phone can't read your contact list. Until it can, nobody gets updates from you, and anyone you just hid can still see your old lines. The app keeps trying.",
+  /** Above the trust map, while the stored lists are read after an unlock. */
+  READING: "Reading your contacts' lines…",
   /** On the map: a number, never who. */
   LEFT_OUT: "{N} of your contacts don't show for some of the people who see your lines: there are more than one list can hold.",
   LEFT_OUT_ONE: "1 of your contacts doesn't show for some of the people who see your lines: there are more than one list can hold.",
@@ -16,6 +18,14 @@ export const KNOW_RUN_COPY = Object.freeze({
   /** A status line in the contact list, not on the map. No number, no cause, and never about one person alone. */
   UNCONFIRMED: "Updates to several people haven't been confirmed for days.",
 });
+
+/** READING is said only when the reading takes longer than this, so a small book doesn't flash it. */
+export const KNOW_READING_AFTER_MS = 1_000;
+/** How long until READING is said: 0 = now, null = not at all. Never beside a sentence that says the list or the lines can't be read: `withheld` is the map's own. */
+export function knowReadingIn(since: number | null, now: number, r: KnowReport | null, withheld: boolean): number | null {
+  if (since === null || withheld || r?.bookUnreadable) return null;
+  return Math.min(KNOW_READING_AFTER_MS, Math.max(0, since + KNOW_READING_AFTER_MS - now));
+}
 
 export function knowMapLines(r: KnowReport | null): string[] {
   if (!r) return [];

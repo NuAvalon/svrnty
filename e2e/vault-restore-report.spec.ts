@@ -20,7 +20,7 @@ import { mintCanonicalFingerprint } from '../src/lib/identity/fingerprint';
 // The note names contacts, so it must not outlive the unlocked session it belongs to: after a lock and unlock it is gone, and after switching to another
 // identity on the same device it is gone and none of its names appear.
 
-const APP = 'http://localhost:3000/';
+const APP = new URL('/', process.env.PLAYWRIGHT_BASE_URL || 'http://localhost:3000').href;
 const UNLOCK_PW = 'unlock-e2e-pass-1234';
 const EXPORT_PW = 'export-e2e-pass-5678';
 

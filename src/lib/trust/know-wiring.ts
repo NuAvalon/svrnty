@@ -113,6 +113,12 @@ export interface KnowReceiver {
   forgetKnowPeer(peer: string): Promise<void>;
   /** An ASK to every contact in `peers` whose row is empty (a table is owed: after linking, a drop, a reset or a restore). */
   askForEmptyKnowRows(peers: readonly string[]): Promise<void>;
+  /**
+   * After an unlock the ties are empty and the tables are still stored: puts each stored table of `peers` back. It sends nothing and
+   * writes nothing. A table that arrives, a Remove or a reset during a read wins over what was read. Returns the contacts whose row
+   * could not be read (the others are in), or null when `going` turned false: then nothing more was read or put in.
+   */
+  fillTies(peers: readonly string[], run: { going(): boolean; pause(): Promise<void> }): Promise<string[] | null>;
   /** ASKs that were due and not sent because the day's count was used up, since this receiver started. */
   asksDropped(): number;
 }
@@ -258,6 +264,26 @@ export function createKnowReceiver(d: KnowReceiverDeps): KnowReceiver {
         const row = await standing(peer);
         if (row !== null && row.table === null) await ask(peer);
       }
+    },
+    async fillTies(peers, run) {
+      const skipped: string[] = [];
+      for (let i = 0; i < peers.length; i++) {
+        if (i > 0) await run.pause();
+        if (!run.going()) return null;
+        const peer = peers[i];
+        const before = ties.changesOf(peer);
+        let places: Uint8Array | null = null;
+        let failed = false;
+        try {
+          const row = await tables.rowOf(peer);
+          if (row?.table) places = decodeKnowTable(row.table).places;
+        } catch { failed = true; } // left as it is: only openKnowRow replaces a row
+        if (!run.going()) return null;
+        if (ties.changesOf(peer) !== before) continue; // something newer than the read is in, or was taken out
+        if (failed) skipped.push(peer);
+        else if (places) ties.setTable(peer, places);
+      }
+      return skipped;
     },
     asksDropped: () => dropped,
   };

@@ -30,6 +30,7 @@ import { liveGate, pollGate } from '@/lib/sync/live-gate';
 import { createCarrierHost, type CarrierHost } from './carrier-host';
 import type { KnowReport } from './carrier-reports';
 import type { KnowFillerEvent } from './know-filler';
+import { setKnowPairsSource, type KnowPairsSource } from './know-pairs-view';
 import { setKnowReportSource } from './know-report-view';
 
 const RELAY_BASE = '/api/relay';
@@ -52,7 +53,7 @@ export async function carrierRecipient(owner: string, peer: string): Promise<Car
   };
 }
 
-export interface CarrierInApp {
+export interface CarrierInApp extends KnowPairsSource {
   /** Look now. Takes nothing, so no caller can say what to send. */
   ring(): void;
   /** The owner this tab runs the carrier for, or null. */
@@ -171,8 +172,10 @@ export function startCarrierInApp(locks: () => CarrierLocks | null = navigatorCa
     (bell as BroadcastChannel & { unref?: () => void }).unref?.();
     bell.onmessage = () => goAgain(); // never read: any message means the same
   }
-  shown = Object.freeze({ ring: () => made.runtime.ring(), running: () => made.runtime.running(), nudge: (event: KnowFillerEvent) => nudgeIn(made, event), report: () => made.report(), linkAgain: (peer: string) => made.linkAgain(peer), onReport: (told: () => void) => made.onReport(told) });
+  shown = Object.freeze({ ring: () => made.runtime.ring(), running: () => made.runtime.running(), nudge: (event: KnowFillerEvent) => nudgeIn(made, event), report: () => made.report(), linkAgain: (peer: string) => made.linkAgain(peer), onReport: (told: () => void) => made.onReport(told),
+    pairs: () => made.pairs(), readingSince: () => made.readingSince(), onPairs: (told: () => void) => made.onPairs(told) });
   setKnowReportSource(shown);
+  setKnowPairsSource(shown);
   return shown;
 }
 
@@ -194,6 +197,7 @@ export function _endCarrierForTests(): void {
   host = null;
   shown = null;
   setKnowReportSource(null);
+  setKnowPairsSource(null);
   counts.clear();
   sendingWindow = newSendingWindow();
 }

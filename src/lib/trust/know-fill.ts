@@ -62,7 +62,7 @@ import { blockedPersonIndex } from './admit-person';
 import { createKnowFiller, holdGuardedDeliver, holdGuardedKeySets, KnowSharedReadError, type KnowFiller, type KnowUnsettled } from './know-filler';
 import { KNOW_LETTER_FIELD_BYTES } from './know-letter';
 import type { KnowTableStore } from './know-table-store';
-import { createKnowTies } from './know-ties';
+import { createKnowPairs, type KnowPairs } from './know-pairs';
 import type { KnowRandom } from './know-viewer-plan';
 import { createKnowAskBudget, createKnowWiring, knowAdmitted, type KnowBookEntry, type KnowReceiver, type KnowSender } from './know-wiring';
 
@@ -86,6 +86,8 @@ export interface KnowFillOptions {
   /** Yields between two slices of the unlock repair. Default: the next task. */
   pause?(): Promise<void>;
   now?(): number;
+  /** The lines, or whether they are being read, have another answer: ask `pairs` (know-pairs.ts). */
+  onPairs?(): void;
   /** Told at every read: 'book' = the whole book with each person's link, latch and hold; 'rows' = the contact rows alone; 'own' = one viewer's own link, latch and hold at their plan in an event; 'sets' = one contact's key sets read for the shared read. For a count in a test. */
   onRead?(kind: 'book' | 'rows' | 'own' | 'sets'): void | Promise<void>;
   /** A test seam: stands in for the read of one person's key sets from the key list. Whatever it answers still passes the hold's guard. */
@@ -96,6 +98,8 @@ export interface KnowFill {
   filler: KnowFiller;
   receiver: KnowReceiver;
   sender: KnowSender;
+  /** What the map may draw from the received tables. end() when the run ends: nothing more is read, and the answer is "unreadable" at once. */
+  pairs: Pick<KnowPairs, 'read' | 'readingSince' | 'end'>;
   /** The key list with the hold in front of it, for Know's own plans. NEVER the carrier's key provider: it answers "no key sets" while a key is unsettled or a read fails,
    *  and to the carrier that means the pair is over (the row goes, with what waits in it: no-keys-answer.test.ts). The carrier gets the plain list, which throws. */
   keySets(peer: string): Promise<CarrierKeySets | null>;
@@ -334,6 +338,8 @@ export function createKnowFill(owner: string, carrier: KnowFillCarrier, opts: Kn
 
   // The wiring is built before the filler; a run it started that threw is handed to the filler once that exists.
   const late: { filler?: KnowFiller } = {};
+  const pause = opts.pause ?? (() => new Promise<void>((r) => setTimeout(r, 0)));
+  const pairs = createKnowPairs({ fillTies: (peers, run) => receiver.fillTies(peers, run), pause, now, changed: () => opts.onPairs?.() });
   const { receiver, sender } = createKnowWiring({
     me: owner,
     carrier: {
@@ -344,7 +350,7 @@ export function createKnowFill(owner: string, carrier: KnowFillCarrier, opts: Kn
       onDeliver: (feature, handler: (msg: CarrierIncoming) => Promise<void>) => carrier.onDeliver(feature, holdGuardedDeliver(handler, unsettled)),
     },
     tables: tablesOf(owner),
-    ties: createKnowTies(),
+    ties: pairs.ties,
     latched: receiverLatched,
     onTrustField: async () => {},
     budget: createKnowAskBudget(),
@@ -391,11 +397,12 @@ export function createKnowFill(owner: string, carrier: KnowFillCarrier, opts: Kn
     shared: { event, drop },
     latched: (peer) => isPeerLatchedAnySource(owner, peer),
     forgetRow,
-    pause: opts.pause ?? (() => new Promise<void>((r) => setTimeout(r, 0))),
+    pause,
+    pairs,
     // The periodic check (the 14-day digest round): its one stored time, the time and the session, as one object.
     digest: { clock: createKnowClockPorts(owner), now, session: () => lockEpoch },
   });
   late.filler = filler;
 
-  return { filler, receiver, sender, keySets, planKeySets: plannedKeySets, book, unsettled, drop };
+  return { filler, receiver, sender, pairs, keySets, planKeySets: plannedKeySets, book, unsettled, drop };
 }

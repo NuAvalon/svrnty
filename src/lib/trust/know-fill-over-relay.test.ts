@@ -5,7 +5,8 @@
 // What is shown: with nothing in the way both viewers get A's table; while B's identity waits in A's hold no letter leaves A for B, B's
 // place is empty in the table C gets, and a table FROM B writes nothing on A; after the compare both go through; after a latch on B
 // (as Block and Remove set it first) no letter leaves for B and C gets a table without B.
-// NOT here: A's ties (the fill keeps them to itself until the read for a screen exists), a carrier built from the fill's key list
+// And: when B and C show each other to A, A's app has their line again after a lock and an unlock (FR5).
+// NOT here: a carrier built from the fill's key list
 // (the rig's carriers hold the rig's keys), Block and Remove through the app's own actions, a second real-store phone.
 // Run: npx tsx --test src/lib/trust/know-fill-over-relay.test.ts            (again with CARRIER_STORE=sealed)
 import 'fake-indexeddb/auto';
@@ -272,4 +273,20 @@ test(`FR4 a latch: after Bea is latched no letter leaves A for her, and Carol ge
   assert.ok(gone.reached && gone.clean, gone.left);
   assert.equal(lettersTo(w, B, log0), 0, 'nothing left A for the latched person');
   assert.ok(tablesTo(w, C, log0) + lettersTo(w, C, log0) >= 1, 'Carol was told');
+});
+
+test(`FR5 a restart: Bea and Carol show each other to A by real letters; after a lock and an unlock A's app has their line again, before it sends anything [${STORE}]`, { timeout: 300_000 }, async () => {
+  const { w, b, c } = await linked();
+  const stored = async (from: string) => (await createKnowTablePorts(A).tableOf(from)) !== null;
+  const m = await w.phase('both tables reach A', async () => (await stored(B)) && (await stored(C)), 2 * HOUR_MS, async () => { await b.mem!.sender.run(A); await c.mem!.sender.run(A); });
+  assert.ok(m.reached && m.clean, m.left);
+  lockSession(); await initSessionKey('session-pass');
+  // The next session's fill, over the same records. Its carrier only counts.
+  const seen: string[] = [];
+  const next: KnowFill = createKnowFill(A, { async send() { seen.push(next.pairs.read().state); return { seq: BigInt(seen.length) }; }, onDeliver() {}, onRowReset() {}, onPhoneAcked() {} }, { pause: async () => {} });
+  assert.equal(next.pairs.read().state, 'unreadable', 'CONTROL: nothing is known before the stored tables are read');
+  await next.filler.repair();
+  assert.deepEqual(next.pairs.read(), { state: 'ok', value: [[B, C].sort()] });
+  assert.ok(seen.length > 0, 'CONTROL: the repair sent something');
+  assert.ok(seen.every((x) => x === 'ok'), 'the lines came before the first letter');
 });

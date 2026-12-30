@@ -53,7 +53,7 @@ import { isTrustLinesLive } from '@/lib/trust/trust-lines-live';
 import '@/lib/trust/layout-memory-lock'; // forget the session layout on lock and identity switch
 import { selectLabels, shortDisplayName, type LabelCandidate } from '@/lib/trust/label-lod';
 import { solarEmber as E } from '@/components/recovery/solar-ember';
-import { KnowMapNotices } from '@/components/trust/KnowRunNotices';
+import { KnowMapNotices, KnowReadingNotice } from '@/components/trust/KnowRunNotices';
 import { CardMenuItem } from '@/components/ui/CardActionMenu';
 import { FirstVisitHint } from '@/components/ui/FirstVisitHint';
 import { ContactActionCard } from '@/components/contacts/ContactActionCard';
@@ -899,6 +899,7 @@ export function TrustMap({
         <p role="status" data-testid="trust-map-lines-withheld" style={{ margin: '0 0 8px', fontSize: 13, lineHeight: 1.5 }}>{LINES_HIDDEN_LINE}</p>
       )}
       <KnowMapNotices />
+      <KnowReadingNotice withheld={linesWithheld === true} />
       {!linesWithheld && linesWaitForMyChoice(visibleContacts, knowSource) && (
         <p role="status" data-testid="trust-map-lines-wait" style={{ margin: '0 0 8px', fontSize: 13, lineHeight: 1.5 }}>{MAP_LINES_WAIT}</p>
       )}

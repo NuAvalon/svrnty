@@ -5,7 +5,8 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import type { KnowReport } from '@/lib/trust/carrier-reports';
 import { knowLinkAgain, knowReport, setKnowReportSource, watchKnowReport, type KnowReportSource } from '@/lib/trust/know-report-view';
-import { KNOW_RUN_COPY as C, knowCardLines, knowMapLines, knowStatusLine } from './know-run-lines';
+import { knowPairsNow, knowReadingSince, setKnowPairsSource, watchKnowPairs } from '@/lib/trust/know-pairs-view';
+import { KNOW_READING_AFTER_MS, KNOW_RUN_COPY as C, knowCardLines, knowMapLines, knowReadingIn, knowStatusLine } from './know-run-lines';
 
 const BOB = 'b0'.repeat(32);
 const QUIET: KnowReport = { bookUnreadable: false, leftOut: 0, unclear: [], stuck: null, noAnswers: false };
@@ -42,6 +43,7 @@ test('KN4 the status line says several people, no number and no cause; records t
 test('KN5 the words, byte for byte', () => {
   assert.deepEqual({ ...C }, {
     BOOK_UNREADABLE: "Your lines can't be sent right now: this phone can't read your contact list. Until it can, nobody gets updates from you, and anyone you just hid can still see your old lines. The app keeps trying.",
+    READING: "Reading your contacts' lines…",
     LEFT_OUT: "{N} of your contacts don't show for some of the people who see your lines: there are more than one list can hold.",
     LEFT_OUT_ONE: "1 of your contacts doesn't show for some of the people who see your lines: there are more than one list can hold.",
     CHOICE_UNREADABLE: "Your choice for {name} can't be read, so {name} counts as private.",
@@ -83,4 +85,39 @@ test('KN7 [static] each notice stands on its screen once, and the page\'s carrie
   assert.equal(count('src/components/contacts/ContactVisibilityControl.tsx', "<KnowCardNotices contactFp={contactFp} name={name} choiceUnreadable={vis.read === 'error'} />"), 1);
   assert.equal(count('src/lib/trust/carrier-app.ts', 'setKnowReportSource(shown);'), 1);
   assert.equal(count('src/lib/trust/know-report-view.ts', "from './carrier-app'"), 0, 'a card must not load the carrier');
+});
+
+test('KN8 "Reading your contacts\' lines…": only while it is read, after about a second, and never beside a sentence that says it can\'t be read', () => {
+  assert.equal(knowReadingIn(null, 5_000, QUIET, false), null, 'nothing is read now');
+  assert.equal(knowReadingIn(5_000, 5_000, QUIET, false), KNOW_READING_AFTER_MS);
+  assert.equal(knowReadingIn(5_000, 5_400, null, false), KNOW_READING_AFTER_MS - 400);
+  assert.equal(knowReadingIn(5_000, 9_000, QUIET, false), 0, 'the map was opened later');
+  assert.equal(knowReadingIn(9_000_000, 5_000, QUIET, false), KNOW_READING_AFTER_MS, 'a clock that went back');
+  assert.equal(knowReadingIn(5_000, 9_000, { ...QUIET, bookUnreadable: true }, false), null);
+  assert.equal(knowReadingIn(5_000, 9_000, QUIET, true), null, 'the map says already that it draws no lines');
+});
+
+test('KN9 the map asks a source that may come later; without one there are no lines and nothing is being read', () => {
+  let heard = 0;
+  const stop = watchKnowPairs(() => { heard++; });
+  assert.deepEqual([knowPairsNow().state, knowReadingSince()], ['unreadable', null]);
+  assert.equal(knowPairsNow(), knowPairsNow(), 'one object: the screen is not drawn again');
+  let changed: (() => void) | null = null;
+  setKnowPairsSource({ pairs: () => ({ state: 'ok', value: [] }), readingSince: () => 3, onPairs: (told) => { changed = told; return () => { changed = null; }; } });
+  assert.deepEqual([heard, knowPairsNow().state, knowReadingSince()], [1, 'ok', 3]);
+  changed!();
+  assert.equal(heard, 2);
+  setKnowPairsSource(null);
+  assert.deepEqual([heard, knowPairsNow().state, changed], [3, 'unreadable', null]);
+  stop();
+});
+
+test('KN10 [static] the page hands the lines to its map, the map has the reading line once, and the map does not load the carrier', () => {
+  const read = (f: string) => readFileSync(f, 'utf8');
+  const page = read('app/page.tsx');
+  assert.match(page, /const knowPairs = useKnowPairs\(\);/);
+  assert.match(page.slice(page.indexOf('<TrustMap'), page.indexOf('onGrow=', page.indexOf('<TrustMap'))), /knowPairs=\{knowPairs\}/);
+  assert.equal(read('src/components/TrustMap.tsx').split('<KnowReadingNotice withheld={linesWithheld === true} />').length - 1, 1);
+  assert.equal(read('src/lib/trust/carrier-app.ts').split('setKnowPairsSource(shown);').length - 1, 1);
+  assert.ok(!read('src/lib/trust/know-pairs-view.ts').includes("from './carrier-app'"));
 });
