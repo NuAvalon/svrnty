@@ -17,6 +17,11 @@
  */
 import type { BeaconStorePort, LatchPort, PairRecord } from '../crypto/beacon-client';
 
+/** A row that is there but isn't text at all: damage of that one row, never a store fault. */
+export class BeaconRowShapeError extends Error {
+  constructor() { super('beacon kv: a stored row is not readable'); this.name = 'BeaconRowShapeError'; }
+}
+
 export interface BeaconKV {
   /** undefined = absent. A read FAILURE throws; it is never reported as absent. */
   get(key: string): Promise<string | undefined>;
@@ -195,7 +200,13 @@ export function createBeaconLatch(kv: BeaconKV, sealer: Sealer, owner: string, o
   return {
     kindOf,
     async exactKindOf(pairId, source) {
-      const raw = await kv.get(keyOf(source, pairId));
+      let raw: string | undefined;
+      try {
+        raw = await kv.get(keyOf(source, pairId));
+      } catch (e) {
+        if (e instanceof BeaconRowShapeError) return 'unreadable'; // that row's own damage; a store fault still throws
+        throw e;
+      }
       return raw === undefined ? null : ((await openedKind(raw, pairId, source)) ?? 'unreadable');
     },
     async isLatched(pairId) {

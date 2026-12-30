@@ -661,13 +661,13 @@ test('S-R3 isPeerLatchedAnySource refuses a non-canonical id before any lookup, 
   const asked: string[] = [];
   const ports = {
     pairIdFor: async (p: string) => { asked.push(p); return `pair-${p.slice(0, 4)}`; },
-    kindOf: async (pairId: string) => (pairId === `pair-${peerOf(2).slice(0, 4)}` ? 'frozen' : null),
+    exactKindOf: async (pairId: string, source: 'local' | 'remote') => (source === 'local' && pairId === `pair-${peerOf(2).slice(0, 4)}` ? 'frozen' : null),
   };
   for (const bad of ['A'.repeat(64), 'a'.repeat(63), '', ' ' + peerOf(1)]) await assert.rejects(() => isPeerLatchedAnySource(o, bad, ports), /canonical/, JSON.stringify(bad));
   assert.deepEqual(asked, [], 'nothing was looked up for a bad id');
   assert.equal(await isPeerLatchedAnySource(o, peerOf(2), ports), true, 'a frozen row is a latch');
   assert.equal(await isPeerLatchedAnySource(o, peerOf(1), ports), false, 'control: no row');
-  await assert.rejects(() => isPeerLatchedAnySource(o, peerOf(1), { pairIdFor: async () => { throw new Error('locked'); }, kindOf: async () => null }), /locked/);
+  await assert.rejects(() => isPeerLatchedAnySource(o, peerOf(1), { pairIdFor: async () => { throw new Error('locked'); }, exactKindOf: async () => null }), /locked/);
 });
 
 test('S-L4 latchedAmong: asked about each person, answers the ones latched; a person whose latch THROWS counts as latched; nobody asked about is never added', async () => {
