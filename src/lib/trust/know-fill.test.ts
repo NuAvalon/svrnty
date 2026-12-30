@@ -9,6 +9,7 @@
 import 'fake-indexeddb/auto';
 import { test, before, beforeEach } from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import { mintHybridRecipient, type HybridRecipient } from '@/lib/sync/hybrid-test-fixture';
 import {
   initSessionKey, lockSession, storeKey, setActiveFingerprint, getContactByFingerprint, addContact, updateContact,
@@ -224,4 +225,10 @@ test('KF7 why no identity on the row reads settled: the store refuses another pe
   ]) await assert.rejects(updateContact(row.id, keys as never), ContactUpdateRefused);
   const after = await rowOf(bob);
   assert.deepEqual([after.public_key, after.pq_kem_public_key, after.pq_sig_public_key], [row.public_key, row.pq_kem_public_key, row.pq_sig_public_key], 'the keys are as they were');
+});
+
+test('KF9 static: the book is read with the strict view, so an identity list that cannot be read throws instead of reading as "nobody has a DID"', () => {
+  const text = readFileSync('src/lib/trust/know-fill.ts', 'utf8');
+  const reads = text.match(/getAllContacts\([^)]*\)/g) ?? [];
+  assert.deepEqual(reads, ["getAllContacts(owner, undefined, 'joined-strict')"], 'every book read of the fill is the strict one');
 });

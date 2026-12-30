@@ -115,7 +115,7 @@ interface Plan { people: Map<string, Person>; from: Shared | null }
 /** The contact rows alone, per person: one read of the contacts and nothing per row. */
 async function readRows(owner: string): Promise<Map<string, Row>> {
   if (!isSessionUnlocked()) throw new Error('know fill: the session is locked');
-  const rows = await getAllContacts(owner);
+  const rows = await getAllContacts(owner, undefined, 'joined-strict');
   const blockedOf = blockedPersonIndex(rows);
   const people = new Map<string, Row>();
   for (const row of rows) {

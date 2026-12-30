@@ -540,6 +540,22 @@ test('T10 a broken authentication tag is never overwritten by recording', async 
   assert.deepEqual(await raw(o), damaged);
 });
 
+test('T11 a strict read throws on a list that is there but cannot be read; no list is an empty list; the default read is unchanged', async () => {
+  const fresh = await setup();
+  const none = await store.getAllContacts(fresh.o, undefined, 'joined-strict');
+  assert.deepEqual(none.map(r => r.did), [undefined], 'no list row at all: read as an empty list, nobody has a DID, nothing thrown');
+  const { o, record, verify, entry } = await setup();
+  await verify();
+  assert.equal(await record(), 'recorded');
+  assert.deepEqual((await store.getAllContacts(o, undefined, 'joined-strict')).map(r => r.did), [entry.did], 'a readable list: the DID is joined');
+  const damaged = (await raw(o))!;
+  damaged.value.ciphertext = 'AAAA';
+  await store.commitExtra(async () => ({ expects: [], ops: [{ store: 'settings', value: damaged }] }));
+  await assert.rejects(store.getAllContacts(o, undefined, 'joined-strict'), /identity list/, 'strict: a list that cannot be read throws, never "nobody has a DID"');
+  assert.deepEqual((await store.getAllContacts(o)).map(r => r.did), [undefined], 'the default read is unchanged: the DID is left out, nothing thrown');
+  assert.deepEqual((await store.getAllContacts(o, [])).map(r => r.did), [undefined], 'the default read with pins is unchanged too');
+});
+
 test('T10 reject the entire malformed list, preserve it on record and reset it on Remove', async () => {
   const { o, id, verify, read, record, entry } = await setup();
   await verify();
