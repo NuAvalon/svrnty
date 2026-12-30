@@ -95,7 +95,7 @@ test('RETRY-ASK-DIGEST: an owed ASK that meets the 14-day round in the same look
     sender: { run: async (_v: string, o?: { ask?: boolean; digest?: unknown }) => { opts.push(o); return { waiting: false } as never; }, digestDue: async () => true },
     receiver: { openKnowRow: async () => 'open', forgetKnowPeer: async () => {}, askForEmptyKnowRows: async () => {} } as never,
     unlocked: () => true, viewers: async () => [B], latched: async () => false, forgetRow: async () => {}, pause: async () => {},
-    digestClock: { read: async () => now - KNOW_DIGEST_ROUND_GAP_MS, write: async () => {} }, now: () => now,
+    digest: { clock: { read: async () => now - KNOW_DIGEST_ROUND_GAP_MS, write: async () => {} }, now: () => now, session: () => 1 },
   });
   filler.owe(B, true);
   await filler.look();

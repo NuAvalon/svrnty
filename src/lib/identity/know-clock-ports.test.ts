@@ -1,5 +1,5 @@
 // src/lib/identity/know-clock-ports.test.ts
-// Gate for createKnowClockPorts: the periodic check's one stored time per owner (know-filler.ts digestClock) over the real client-store against fake-indexeddb
+// Gate for createKnowClockPorts: the periodic check's one stored time per owner (know-filler.ts digest.clock) over the real client-store against fake-indexeddb
 // (a test double: real-browser behaviour is not covered here). Absent reads null; a row that can't be opened reads null ONLY with proof (read, opened under a session
 // that this unlock verified for the owner, still unlocked after the open) and is never deleted; anything else throws. A lower time replaces a higher one.
 // Run: npx tsx --test src/lib/identity/know-clock-ports.test.ts

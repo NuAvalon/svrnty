@@ -88,6 +88,12 @@ async function world() {
       if (s === 'unreadable') throw new Error('unreadable');
       return s === undefined ? { current: { key: keyOf(peer), passId: 'p' }, others: [] } : s;
     },
+    // The periodic check's own-key port: the same stored sets, read outside any plan (in the app, the guarded reader).
+    digestKeySets: async (viewer) => {
+      const s = sets.get(viewer);
+      if (s === 'unreadable') throw new Error('unreadable');
+      return s === undefined ? { current: { key: keyOf(viewer), passId: 'p' }, others: [] } : s;
+    },
     sendRows,
     readRow: async (viewer) => { const r = await viewers.read(viewer); return r.state === 'read' ? r.row : null; },
     clear: (viewer, batchId) => viewers.clear(viewer, batchId),
@@ -473,10 +479,10 @@ test('DS4 a lost withdrawal: the letter that emptied the table never arrived; th
   }
 });
 
-test('DS5 no pair key for the viewer: not due and nothing sent; a FULL that waits (first letter) takes no digest beside it', async () => {
+test('DS5 no pair key for the viewer: the check THROWS (the round keeps that window) and nothing is sent; a FULL that waits (first letter) takes no digest beside it', async () => {
   const w = await world();
   w.sets.set(V, null);
-  assert.equal(await w.sender.digestDue(V, windows().due), false);
+  await assert.rejects(w.sender.digestDue(V, windows().due), /no usable key/, 'no usable key throws: a false would pass the window');
   await w.sender.run(V, { digest: windows().due });
   assert.equal(w.sent.length, 0);
   const v = await world();

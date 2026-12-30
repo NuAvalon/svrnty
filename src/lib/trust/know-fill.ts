@@ -59,7 +59,7 @@ import {
 } from '@/lib/identity/client-store';
 import { keysUnsettled } from '@/lib/identity/identity-hold-reader';
 import { blockedPersonIndex } from './admit-person';
-import { createKnowFiller, holdGuardedDeliver, holdGuardedKeySets, type KnowFiller, type KnowUnsettled } from './know-filler';
+import { createKnowFiller, holdGuardedDeliver, holdGuardedKeySets, KnowSharedReadError, type KnowFiller, type KnowUnsettled } from './know-filler';
 import { KNOW_LETTER_FIELD_BYTES } from './know-letter';
 import type { KnowTableStore } from './know-table-store';
 import { createKnowTies } from './know-ties';
@@ -227,8 +227,14 @@ export function createKnowFill(owner: string, carrier: KnowFillCarrier, opts: Kn
     const gen = generation;
     const lock = lockEpoch;
     // BEFORE the reads: a write that lands during them shows at the next plan's compare. The compare just made serves when it was "same".
-    const stamp = same && seen !== null ? seen : await knowSharedReadStamp(owner);
-    const people = await readBook();
+    let stamp: string; let people: Map<string, Person>;
+    try {
+      stamp = same && seen !== null ? seen : await knowSharedReadStamp(owner);
+      people = await readBook();
+    } catch (e) {
+      if (!isSessionUnlocked()) throw e; // a lock stays a lock: the round is cut short and goes again after the unlock
+      throw new KnowSharedReadError(e);
+    }
     // ONLY the age made this read (the compare said "same", and no nudge or lock came since): the key sets already read stay,
     // for the people the new book still has (a read that failed was never among them). Any other reason starts with none.
     const sets = new Map<string, CarrierKeySets | null>();
@@ -346,6 +352,13 @@ export function createKnowFill(owner: string, carrier: KnowFillCarrier, opts: Kn
     newRef: () => bytesToHex(randomBytes(16)),
     book: planBook,
     keySets: plannedKeySets,
+    // Inside an event (the periodic check's round is one): "unsettled" from the shared read, read FIRST and outside the guard, so a
+    // read that fails ends the round instead of counting as one viewer's missing key. Outside an event: the guarded reader, as before.
+    digestKeySets: async (viewer) => {
+      if (events === 0) return keySets(viewer);
+      const s = await sharedNow();
+      return holdGuardedKeySets(rawKeySets, async (peer) => s.people.get(peer)?.unsettled ?? true)(viewer);
+    },
     async sendRows(viewer, decide) {
       planning.set(viewer, (planning.get(viewer) ?? 0) + 1);
       try {
@@ -379,8 +392,8 @@ export function createKnowFill(owner: string, carrier: KnowFillCarrier, opts: Kn
     latched: (peer) => isPeerLatchedAnySource(owner, peer),
     forgetRow,
     pause: opts.pause ?? (() => new Promise<void>((r) => setTimeout(r, 0))),
-    // The periodic check's one stored time (the 14-day digest round): without it the round never runs.
-    digestClock: createKnowClockPorts(owner),
+    // The periodic check (the 14-day digest round): its one stored time, the time and the session, as one object.
+    digest: { clock: createKnowClockPorts(owner), now, session: () => lockEpoch },
   });
   late.filler = filler;
 
