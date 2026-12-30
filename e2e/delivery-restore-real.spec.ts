@@ -9,7 +9,7 @@ import { test, expect, type Page } from '@playwright/test';
  * as it was; Off is set before the export so a restored "off" can only have come from the vault (a default would be "on").
  * The mint/export/restore steps are the ones recovery-canonical-persist.spec.ts drives; this file asserts the Delivery side of them.
  */
-const APP = 'http://localhost:3000/';
+const APP = new URL('/', process.env.PLAYWRIGHT_BASE_URL || 'http://localhost:3000').href;
 const UNLOCK_PW = 'unlock-e2e-pass-1234';
 const EXPORT_PW = 'export-e2e-pass-5678';
 const RECOVER_PW = 'recover-e2e-pass-9012';

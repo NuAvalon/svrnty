@@ -20,7 +20,7 @@ test.use({ bypassCSP: true });
 
 const PASS = 'e2e-passphrase-1234';
 const EXPORT_PW = 'export-e2e-pass-5678';
-const APP = 'http://localhost:3000/';
+const APP = new URL('/', process.env.PLAYWRIGHT_BASE_URL || 'http://localhost:3000').href;
 const NOTICE = 'suppression-left-out-notice';
 
 const bundle = (file: string): string =>

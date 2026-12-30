@@ -19,9 +19,11 @@ import { createCarrierKeyPorts, createCarrierStorePorts, isOwnerVerifiedBySessio
 import { subscribeSessionLock, subscribeSessionUnlock } from '../identity/session-lock-listeners';
 import { createKnowFill, type KnowFill } from './know-fill';
 import { createRunReports, type KnowReport, type RunReports } from './carrier-reports';
+import { NO_KNOW_PAIRS } from './know-pairs';
+import type { KnowPairsRead } from './peer-trust-chords';
 import { KNOW_FEATURE, KNOW_FULL_FEATURE } from './know-wiring';
 
-type HostKnow = Pick<KnowFill, 'filler' | 'drop' | 'book'>;
+type HostKnow = Pick<KnowFill, 'filler' | 'drop' | 'book'> & Partial<Pick<KnowFill, 'pairs'>>;
 export type CarrierGuard = <T extends object>(ports: T) => T;
 
 export interface CarrierHostDeps {
@@ -35,7 +37,7 @@ export interface CarrierHostDeps {
   schedule(fn: () => void, ms: number): () => void;
   /** Tests only; the app leaves these out. */
   verified?(owner: string): boolean;
-  make?(owner: string, transport: CarrierTransport, guard: CarrierGuard, reports: RunReports): { carrier: UpdateCarrier; know: HostKnow };
+  make?(owner: string, transport: CarrierTransport, guard: CarrierGuard, reports: RunReports, onPairs: () => void): { carrier: UpdateCarrier; know: HostKnow };
   sessions?: { onUnlock(tell: (owner: string | null) => void): () => void; onLock(tell: () => void): () => void };
 }
 
@@ -49,6 +51,12 @@ export interface CarrierHost {
   linkAgain(peer: string): Promise<boolean | null>;
   /** Called when report() has another answer, the end of a run included. Returns the way to stop. */
   onReport(told: () => void): () => void;
+  /** Know's lines for the map (know-pairs.ts): "unreadable" without a run in this tab, after a lock or a switch, and until the stored tables were read once. */
+  pairs(): KnowPairsRead;
+  /** When the first pass over the stored tables that is at work now began; null while none is. */
+  readingSince(): number | null;
+  /** Called when pairs() or readingSince() has another answer; the end of a run is told in the same step. Returns the way to stop. */
+  onPairs(told: () => void): () => void;
   /** Something failed that may have been the book: it is read after the next look. */
   doubtBook(): void;
   /** Stops listening to the session and ends the run. */
@@ -74,7 +82,7 @@ function guarded<T extends object>(raw: T, run: { dead: boolean }): T {
   });
 }
 
-function makeParts(owner: string, transport: CarrierTransport, guard: CarrierGuard, gOf: (peer: string) => Promise<number>, now: () => number, reports: RunReports) {
+function makeParts(owner: string, transport: CarrierTransport, guard: CarrierGuard, gOf: (peer: string) => Promise<number>, now: () => number, reports: RunReports, onPairs: () => void) {
   const raw = createCarrierStorePorts(owner);
   const stores = { store: guard(raw.store), device: guard(raw.device), repairs: guard(raw.repairs) };
   const carrier = guard(createUpdateCarrier({
@@ -92,7 +100,7 @@ function makeParts(owner: string, transport: CarrierTransport, guard: CarrierGua
   carrier.onRelinkNeeded(async () => { reports.onLinkAgain(); });
   carrier.onResetHeld(async (why) => { reports.onStuck(why); });
   carrier.onPeerRestored(async () => { /* nothing to tell: a phone that restored asks for its table by itself */ });
-  return { carrier, know: createKnowFill(owner, carrier, { now, onCut: reports.onCut, onUnreadable: reports.onUnreadable }) };
+  return { carrier, know: createKnowFill(owner, carrier, { now, onCut: reports.onCut, onUnreadable: reports.onUnreadable, onPairs }) };
 }
 
 export function createCarrierHost(d: CarrierHostDeps): CarrierHost {
@@ -100,6 +108,8 @@ export function createCarrierHost(d: CarrierHostDeps): CarrierHost {
   let run: Run | null = null;
   let wanted: string | null = null;
   const listeners = new Set<() => void>();
+  const pairListeners = new Set<() => void>();
+  const pairsChanged = (): void => { for (const told of [...pairListeners]) { try { told(); } catch { /* the listener's own fault */ } } };
   const changed = (): void => { for (const told of [...listeners]) { try { told(); } catch { /* the listener's own fault */ } } };
 
   function end(): void {
@@ -108,6 +118,8 @@ export function createCarrierHost(d: CarrierHostDeps): CarrierHost {
     if (!r) return;
     r.flag.dead = true;
     try { r.know.drop(); } catch { /* dropping must never block a lock */ }
+    try { r.know.pairs?.end(); } catch { /* nor this */ }
+    pairsChanged(); // the lines go in the same step as the lock
     changed();
   }
 
@@ -120,7 +132,7 @@ export function createCarrierHost(d: CarrierHostDeps): CarrierHost {
       const flag = { dead: false };
       const guard: CarrierGuard = (x) => guarded(x, flag);
       const reports = createRunReports(() => { if (!flag.dead) changed(); });
-      const parts = (d.make ?? ((o, t, g, n) => makeParts(o, t, g, d.gOf(o), d.now, n)))(owner, transport, guard, reports);
+      const parts = (d.make ?? ((o, t, g, n, p) => makeParts(o, t, g, d.gOf(o), d.now, n, p)))(owner, transport, guard, reports, () => { if (!flag.dead) pairsChanged(); });
       const r: Run = { owner, carrier: guard(parts.carrier), know: parts.know, flag, ready: false, reports };
       run = r;
       return {
@@ -206,6 +218,9 @@ export function createCarrierHost(d: CarrierHostDeps): CarrierHost {
       } catch { return null; }
     },
     onReport(told) { listeners.add(told); return () => { listeners.delete(told); }; },
+    pairs() { return run && !run.flag.dead ? run.know.pairs?.read() ?? NO_KNOW_PAIRS : NO_KNOW_PAIRS; },
+    readingSince() { return run && !run.flag.dead ? run.know.pairs?.readingSince() ?? null : null; },
+    onPairs(told) { pairListeners.add(told); return () => { pairListeners.delete(told); }; },
     doubtBook() { run?.reports.doubtBook(); },
     dispose() {
       offUnlock();

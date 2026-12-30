@@ -18,7 +18,7 @@ import { test, expect, type Page } from '@playwright/test';
 // (empty IndexedDB = new device) -> assert canonical fp + PQ pubs in IndexedDB -> reload ->
 // re-assert (persistence). The minted fingerprint is compared against the restored one.
 
-const APP = 'http://localhost:3000/';
+const APP = new URL('/', process.env.PLAYWRIGHT_BASE_URL || 'http://localhost:3000').href;
 const NAME = 'Recovery E2E';
 // Deliberately distinct: the unlock passphrase (keys-at-rest) is NOT the export encryption
 // password. Restore(vault path) must accept the EXPORT password, so keeping them different guards

@@ -98,6 +98,8 @@ function tab(lm: ReturnType<typeof lockManager>, c: ReturnType<typeof clock>, s:
   look?: () => Promise<void>;
   tick?: () => Promise<void>;
   relink?: (peer: string) => Promise<boolean>;
+  pairs?: { read(): unknown; readingSince(): number | null; end(): void };
+  onPairs?: (tell: () => void) => void;
 } = {}) {
   const log: string[] = [];
   const writes: string[] = [];
@@ -115,7 +117,8 @@ function tab(lm: ReturnType<typeof lockManager>, c: ReturnType<typeof clock>, s:
     schedule: c.schedule,
     verified: o.verified ?? (() => true),
     sessions: s.deps,
-    make(owner, transport, guard, told) {
+    make(owner, transport, guard, told, pairsChanged) {
+      o.onPairs?.(pairsChanged);
       built.push(owner);
       reports = told;
       if (o.makeFails) throw new Error('build failed');
@@ -138,6 +141,7 @@ function tab(lm: ReturnType<typeof lockManager>, c: ReturnType<typeof clock>, s:
             marked: () => waiting,
           },
           drop: () => { drops.push(owner); },
+          ...(o.pairs ? { pairs: o.pairs } : {}),
           book: async () => { if (hold) await hold; if (bookFails) throw new Error('a damaged list'); return PEERS.map((peer) => ({ peer })); },
         },
       } as never;
@@ -427,6 +431,29 @@ test('H17 the end of "link again" is told within about a minute, though the carr
   asked = 0;
   await c.advance(5 * REPORT_RECHECK_MS);
   assert.equal(asked, 0);
+});
+
+test('H18 the lines: "unreadable" without a run; a lock and a switch end them and tell it in the same step; an old run is no longer heard', async () => {
+  const lm = lockManager(), c = clock(), s = sessions();
+  let tell: () => void = () => {};
+  let ends = 0;
+  const t = tab(lm, c, s, { pairs: { read: () => ({ state: 'ok', value: [] }), readingSince: () => 7, end: () => { ends += 1; } }, onPairs: (f) => { tell = f; } });
+  const seen: string[] = [];
+  t.host.onPairs(() => { seen.push(t.host.pairs().state); });
+  assert.deepEqual([t.host.pairs().state, t.host.readingSince()], ['unreadable', null]);
+  s.unlock(A);
+  await c.advance(1);
+  assert.deepEqual([t.host.pairs().state, t.host.readingSince()], ['ok', 7]);
+  seen.length = 0;
+  tell();
+  assert.deepEqual(seen, ['ok']);
+  const old = tell;
+  s.lock();
+  assert.deepEqual(seen, ['ok', 'unreadable'], 'nothing awaited: the lock itself told it');
+  assert.equal(ends, 1);
+  assert.equal(t.host.readingSince(), null);
+  old();
+  assert.equal(seen.length, 2);
 });
 
 test('H8 static: only the app\'s own start imports carrier-host (off until Know\'s switch)', () => {

@@ -25,6 +25,7 @@ import { starsOnly } from '@/lib/trust/grow-gate';
 import { subscribeContactChanges } from '@/lib/contacts/contact-events';
 import { startLiveBookPolling } from '@/lib/sync/live-book-poll';
 import { appPollGate, startCarrierInApp } from '@/lib/trust/carrier-app';
+import { useKnowPairs } from '@/lib/trust/know-pairs-view';
 import { withSafetyWrite } from '@/lib/contacts/safety-write';
 import { consentFromRecord, NO_CONSENT } from '@/lib/contacts/share-settings-patch';
 import { distressWentHeldPatch, acceptIntroHeldPatch, addLabelHeldPatch, trustMapEditPatch } from '@/lib/contacts/metadata-patches';
@@ -395,6 +396,7 @@ export default function Home() {
 
   // Know's carrier, once per page; off in every shipped app. It follows locks, unlocks and identity switches by itself, so nothing here stops it.
   useEffect(() => { startCarrierInApp(); }, []);
+  const knowPairs = useKnowPairs(); // "unreadable" while Know is off
 
   // Living book + Gate: poll at the shell so a share-link joiner lands while you're
   // on Galaxy / Grow, not only after opening Contacts. Burst after unlock, Grow, and focus.
@@ -848,6 +850,7 @@ export default function Home() {
                 ownerName={identity.identity.name}
                 contacts={contacts}
                 linesWithheld={bookUnreadable}
+                knowPairs={knowPairs}
                 onGrow={() => setGrowOpen(true)}
                 onRefresh={async () => {
                   const { pollLiveBookOnce } = await import('@/lib/sync/live-book-poll');

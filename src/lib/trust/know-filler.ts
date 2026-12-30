@@ -44,6 +44,7 @@
 // carrier takes them.
 
 import type { CarrierIncoming, CarrierKeySets } from '@/lib/carrier/update-carrier';
+import type { KnowPairs } from './know-pairs';
 import type { KnowDigestWindow, KnowReceiver, KnowSender } from './know-wiring';
 
 /** A marked viewer waits at most this many looks between two tries (36 looks of 5 s = 3 minutes). */
@@ -109,6 +110,8 @@ export interface KnowSharedRead {
 export interface KnowFillerDeps {
   sender: Pick<KnowSender, 'run'> & Partial<Pick<KnowSender, 'digestDue'>>;
   receiver: Pick<KnowReceiver, 'openKnowRow' | 'forgetKnowPeer' | 'askForEmptyKnowRows'>;
+  /** The lines of this run (know-pairs.ts): filled from the stored tables before the repair sends anything, and tried again at the looks. */
+  pairs?: Pick<KnowPairs, 'want' | 'fill' | 'look'>;
   /** The real session's state. */
   unlocked(): boolean;
   /** Everyone who gets Know letters now (linked, not blocked, not latched), read from the book. Throws when it can't be read. */
@@ -273,6 +276,11 @@ export function createKnowFiller(d: KnowFillerDeps): KnowFiller {
     async look() {
       if (!d.unlocked()) return;
       const s = g?.session();
+      const lines = d.pairs?.look(() => d.viewers(), () => sameSession(s));
+      if (lines) {
+        await lines;
+        if (!sameSession(s)) return;
+      }
       await round();
       if (marks.size === 0 || !sameSession(s)) return;
       for (const [viewer, m] of [...marks]) {
@@ -286,7 +294,9 @@ export function createKnowFiller(d: KnowFillerDeps): KnowFiller {
     async repair() {
       requireUnlocked();
       const s = g?.session();
+      d.pairs?.want();
       const viewers = await d.viewers();
+      await d.pairs?.fill(viewers, () => sameSession(s));
       for (let i = 0; i < viewers.length; i++) {
         if (i > 0 && i % KNOW_FILLER_REPAIR_SLICE === 0) await d.pause();
         if (!sameSession(s)) return;

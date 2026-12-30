@@ -163,3 +163,15 @@ test('fixed random replacements agree with all sender and slot pairs after each 
     }
   }
 });
+
+test('changesOf moves with every table put in or taken out, also when there was none, and for that person only', () => {
+  const index = createKnowTies();
+  assert.equal(index.changesOf(fp(1)), 0);
+  const seen: number[] = [];
+  index.removeTable(fp(1)); seen.push(index.changesOf(fp(1)));
+  index.setTable(fp(1), table(half(1, 2))); seen.push(index.changesOf(fp(1)));
+  index.setTable(fp(1), table(half(1, 2))); seen.push(index.changesOf(fp(1)));
+  index.removeTable(fp(1)); seen.push(index.changesOf(fp(1)));
+  assert.equal(new Set([0, ...seen]).size, 5, 'a new answer each time');
+  assert.equal(index.changesOf(fp(2)), 0);
+});

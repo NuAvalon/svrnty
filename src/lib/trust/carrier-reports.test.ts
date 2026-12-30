@@ -91,7 +91,7 @@ test('RP5 stuck and no answers; a listener or a source that throws stops nothing
 test('RP6 [static] the one builder of the carrier hands every report on, and gives the carrier the plain key list', () => {
   const src = readFileSync('src/lib/trust/carrier-host.ts', 'utf8');
   for (const m of ['onRelinkNeeded', 'onResetHeld', 'onPeerRestored']) assert.equal(src.split(`carrier.${m}(`).length, 2, m);
-  assert.match(src, /createKnowFill\(owner, carrier, \{ now, onCut: reports\.onCut, onUnreadable: reports\.onUnreadable \}\)/);
+  assert.match(src, /createKnowFill\(owner, carrier, \{ now, onCut: reports\.onCut, onUnreadable: reports\.onUnreadable, onPairs \}\)/);
   assert.match(src, /keys: createCarrierKeys\(createCarrierKeyPorts\(owner\)\),/);
 });
 

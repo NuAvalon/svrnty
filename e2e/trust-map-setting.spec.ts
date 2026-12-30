@@ -5,7 +5,7 @@ import { execFileSync } from 'node:child_process';
 
 test.use({ bypassCSP: true }); // the harness is injected with addScriptTag, which the page's script policy refuses, as it should
 
-const APP = 'http://localhost:3000/';
+const APP = new URL('/', process.env.PLAYWRIGHT_BASE_URL || 'http://localhost:3000').href;
 const UNLOCK_PW = 'unlock-e2e-pass-1234';
 const EXPORT_PW = 'export-e2e-pass-5678';
 const hex = (n: number): string => n.toString(16).padStart(64, '0');
