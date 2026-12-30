@@ -60,6 +60,8 @@ export interface KnowViewerRow {
   askOwed: boolean;
   /** A FULL is owed (a write count would run out). */
   fullOwed: boolean;
+  /** The carrier's name (pairKeyId) of the viewer's pair key this row was sent under; none before the first plan that knew it. */
+  keyMark?: string;
 }
 
 export interface KnowRandom {
@@ -69,6 +71,8 @@ export interface KnowRandom {
 }
 
 export interface KnowPlanInput {
+  /** The viewer's pair key is another one: a field letter may have died with the old key, so the field goes again. */
+  fieldUnknown?: boolean;
   row: KnowViewerRow | null;
   myFp: string;
   viewerFp: string;
@@ -140,15 +144,9 @@ function full(input: KnowPlanInput, slots: Map<string, Uint8Array>, row: KnowVie
 }
 
 export function planKnowViewer(input: KnowPlanInput): KnowPlan {
-  const { row, viewerFp, now, random } = input;
+  let { row } = input;
+  const { viewerFp, now, random } = input;
   if (!(input.trustField instanceof Uint8Array) || input.trustField.length !== KNOW_LETTER_FIELD_BYTES) throw new Error('know-viewer-plan: a Trust field is 100 bytes');
-  // A letter still waits: nothing new goes. An ask that comes now stays owed, unless a FULL is already waiting (it answers it).
-  if (row && row.pending.length > 0) {
-    const owe = input.ask && !row.askOwed && !row.pending.some((p) => p.carrierClass === 'bulk');
-    // Unchanged unless the ask is newly owed: the same row back, so the caller writes nothing.
-    return { row: owe ? { ...row, askOwed: true } : row, letters: [], cut: [] };
-  }
-
   // What the viewer holds now at each mapped place: a slot (bytes differ from that place's padding) or padding.
   const held = new Map<string, Uint8Array>();
   let places: Uint8Array | null = null;
@@ -162,7 +160,7 @@ export function planKnowViewer(input: KnowPlanInput): KnowPlan {
   }
   const target = knowTableSlots({ contacts: input.contacts, before: held, myFp: input.myFp, viewerFp });
   // What the viewer holds as its Trust field: the last one sent, or none (zeros) before the first letter.
-  const fieldChanged = !sameBytes(row?.field ?? new Uint8Array(KNOW_LETTER_FIELD_BYTES), input.trustField);
+  const fieldChanged = input.fieldUnknown === true || !sameBytes(row?.field ?? new Uint8Array(KNOW_LETTER_FIELD_BYTES), input.trustField);
 
   // The ask cap: only answers to an ASK count; a FULL needed for any other reason is never held.
   const answers = liveAnswers(row?.askAnswers ?? [], now);
@@ -180,6 +178,19 @@ export function planKnowViewer(input: KnowPlanInput): KnowPlan {
       const pad = knowPadding({ padKey: row.padKey, viewerFp, edition: row.state.edition, place: p, writes: row.state.writes[p] });
       if (!sameBytes(placeBytes(places, p), pad)) hides = true;
     }
+  }
+  // A letter still waits: nothing new goes, unless the waiting letters carry somebody hidden meanwhile (a held slot the target lacks).
+  // Then every waiting FULL and SMALL goes exactly as cleanKnowRow drops them and a FULL is owed; dropped to nothing, this plan builds it.
+  // An ask that comes now stays owed, unless a FULL is already waiting (it answers it).
+  if (row && row.pending.length > 0) {
+    const dropped = hides && row.pending.some(carriesTable) ? dropWaitingTables(row) : null;
+    if (!dropped || dropped.pending.length > 0) {
+      const keep = dropped ?? row;
+      const owe = input.ask && !keep.askOwed && !keep.pending.some((p) => p.carrierClass === 'bulk');
+      // Unchanged unless something was dropped or the ask is newly owed: the same row back, so the caller writes nothing.
+      return { row: owe ? { ...keep, askOwed: true } : keep, letters: [], cut: [] };
+    }
+    row = dropped;
   }
   let reason: 'none' | 'first' | 'ask' | 'owed' | 'step' | 'many' | 'no-place' | 'count' = 'none';
   const changes: KnowChange[] = [];
@@ -254,10 +265,10 @@ export function planKnowViewer(input: KnowPlanInput): KnowPlan {
   const batch = () => bytesToHex(random.bytes(16));
   if (reason !== 'none') {
     // A FULL carries no Trust field: a changed field goes first, as its own field-only letter.
-    if (fieldChanged) letters.push({ batchId: batch(), carrierClass: 'letter', bytes: packKnowLetter({ kind: 3, field: input.trustField }), breakKind: input.trustBreak });
+    if (fieldChanged) letters.push({ batchId: batch(), carrierClass: 'letter', bytes: packKnowLetter({ kind: 3, field: input.trustField }), breakKind: input.trustBreak || input.fieldUnknown === true });
     const f = full(input, target.slots, row);
     // With no row before it (none, or unreadable and deleted whole) nobody knows whether a hide was in the last table: always breakKind.
-    f.letter.breakKind = hides || row === null;
+    f.letter.breakKind = hides || row === null || row.fullOwed; // an owed FULL may carry a hide whose letter was dropped
     letters.push(f.letter);
     // Only an answer to an ASK counts toward the cap; a FULL sent for any reason answers the ask.
     const answered = reason === 'ask' ? [...answers, now] : answers;
@@ -318,6 +329,21 @@ export function cleanKnowRow(row: KnowViewerRow, gone: readonly { person: string
   for (const e of gone) if (e.at > clean && [...next.state.places.keys()].some((k) => contactOf(k) === e.person)) next = removeFromKnowRow(next, e.person);
   if (next === row) return { row, took: false };
   if (next.pending.length === 0) return { row: next, took: true };
+  return { row: dropWaitingTables(next), took: true };
+}
+
+/** A waiting FULL, or a SMALL (it holds slots); a field-only or ask letter holds none. */
+function carriesTable(p: KnowPending): boolean {
+  if (p.carrierClass === 'bulk') return true;
+  const read = readKnowLetter(p.bytes);
+  return !(read.state === 'read' && (read.part.kind === 'field-only' || read.part.kind === 'ask'));
+}
+
+/**
+ * The waiting letters with every FULL and SMALL taken out, as cleanKnowRow and a plan that finds somebody hidden both do: a field-only (or
+ * ask) letter stays, each dropped SMALL leaves a field-only letter with ITS field and ITS breakKind under its batch id, and a FULL is owed.
+ */
+function dropWaitingTables(next: KnowViewerRow): KnowViewerRow {
   const pending: KnowPending[] = [];
   let field = next.field;
   for (const p of next.pending) {
@@ -329,5 +355,5 @@ export function cleanKnowRow(row: KnowViewerRow, gone: readonly { person: string
     else if (read.state === 'read') pending.push({ batchId: p.batchId, carrierClass: 'letter', bytes: packKnowLetter({ kind: 3, field: read.field }), breakKind: p.breakKind });
     else field = new Uint8Array(KNOW_LETTER_FIELD_BYTES); // our own letter, damaged: its field may never have gone, so the next plan sends the field again
   }
-  return { row: { ...next, field, pending, fullOwed: true }, took: true };
+  return { ...next, field, pending, fullOwed: true };
 }
