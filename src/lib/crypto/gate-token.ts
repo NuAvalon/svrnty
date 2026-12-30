@@ -11,7 +11,7 @@
 // Every input has a fixed width, so the concatenation is unambiguous with no length prefixes. Anything malformed is refused (the throwing functions throw; verify
 // returns false and never throws).
 //
-// The epoch LENGTH is an open decision of the owner of the product: gateEpochMs() refuses until it is made. epochAt takes the length as an argument.
+// The epoch LENGTH is not here: its one place is sync/live-gate.ts. epochAt takes the length as an argument.
 // No function here keeps, returns or changes an input (the caller zeroes its own pass when it is done).
 
 import { hmac } from '@noble/hashes/hmac.js';
@@ -87,14 +87,6 @@ export function verifyGateInnerMac(pass: Uint8Array, mailboxId: string, epoch: n
   } catch {
     return false;
   }
-}
-
-/** Not chosen yet. The length of an epoch decides how fast a block takes effect and how often an owner uploads; it is the owner of the product's call. */
-const GATE_EPOCH_MS: number | null = null;
-
-export function gateEpochMs(): number {
-  if (GATE_EPOCH_MS === null) throw new Error('the gate epoch length is not chosen yet (an open decision)');
-  return GATE_EPOCH_MS;
 }
 
 /** The epoch number a time falls in: floor(now / length). Both are whole numbers of milliseconds. */

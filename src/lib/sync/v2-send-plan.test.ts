@@ -214,7 +214,7 @@ test('P5 PURE: no timer, no clock, no random, no network, no storage, no console
   const imports = [...src.matchAll(/^import\s+(type\s+)?[\s\S]*?from\s+'([^']+)';/gm)].map((m) => `${m[1] ? 'type ' : ''}${m[2]}`).sort();
   assert.deepEqual(imports, ['./mailbox-v2-transport', '@/lib/crypto/gate-frame', '@/lib/crypto/gate-token', 'type @/lib/identity/client-store'].sort(), 'the import list is exactly this');
   assert.match(src, /import \{[^}]*\bepochOf\b[^}]*\bcheckConfig\b[^}]*\} from '\.\/mailbox-v2-transport'|import \{[^}]*\bcheckConfig\b[^}]*\bepochOf\b[^}]*\} from '\.\/mailbox-v2-transport'/, 'the epoch and the config check are the RECEIVE side\'s own');
-  assert.doesNotMatch(src, /Math\.floor|gateEpochMs|epochAt\(/, 'no private epoch computation, never gateEpochMs() (it throws until the pick)');
+  assert.doesNotMatch(src, /Math\.floor|epochAt\(/, 'no private epoch computation');
 });
 
 test('P6 NOTHING is cached: two plans with the store changed between them each see the CURRENT row (a replaced pass changes the frame\'s pass id; a removed row is v1-no-pass; a latch that appears is none-latched)', async () => {

@@ -9,10 +9,11 @@ import { deriveMailboxAuthKeypairV2 } from '@/lib/crypto/mailbox-auth-seed';
 import { deriveMailboxIdV2, isMailboxIdV2, signOwnerRequestV2, type MailboxAuthKeypair } from '@/lib/relay/mailbox-auth-v2';
 import { decideGated, type GateBookEntry, type GateDedupeStore, type GateDropReason } from '@/lib/crypto/gate-frame';
 import { asGatedEnvelopePackage, type GatedEnvelopePackage } from './hybrid-dual-read';
+import { isKnowLive } from '@/lib/trust/know-live';
 
-/** The client flag. A constant false: turning v2 on is its own reviewed change, after the end-to-end gate (the relay's own flag stays off and untouched). */
+/** The client flag: Know's one switch (trust/know-live.ts), false in every shipped app. The relay has its own flag, off and untouched. */
 export function isMailboxV2Live(): boolean {
-  return false;
+  return isKnowLive();
 }
 
 // ── the owner's v2 mailbox ──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────

@@ -344,7 +344,7 @@ test('H10 dark: outside the store the pass book is READ by the v2 poll builder (
   assert.deepEqual(callers, ['src/lib/sync/live-book-poll.ts', 'src/lib/trust/joiner-accept-real.ts'], 'the shipped files outside client-store.ts that use the pass book: the v2 poll builder and the joiner\'s Accept');
   const real = readFileSync(join(REPO, 'src/lib/trust/joiner-accept-real.ts'), 'utf8');
   assert.match(real, /live: isPassExchangeLive,/, 'the joiner\'s Accept writes only behind the pass exchange gate');
-  assert.match(readFileSync(join(REPO, 'src/lib/claim-gates.ts'), 'utf8'), /export function isPassExchangeLive\(\): boolean \{\s*return false;\s*\}/, 'and the gate is a constant false');
+  assert.match(readFileSync(join(REPO, 'src/lib/claim-gates.ts'), 'utf8'), /export function isPassExchangeLive\(\): boolean \{\s*return isKnowLive\(\);\s*\}/, 'and the gate is Know\'s one switch, off in every shipped app (know-live.test.ts)');
   assert.doesNotMatch(real, /\b(issueGatePass|replaceAllGatePasses|removeGatePassesOfPeer)\b/, 'it never calls the other writers');
   assert.doesNotMatch(readFileSync(join(REPO, 'src/lib/sync/live-book-poll.ts'), 'utf8'), /\b(issueGatePass|_issueGatePassWithIdSourceForTests|_issueGatePassWithClockForTests|_replaceAllGatePassesWithClockForTests|_writeGateBookForTests|replaceAllGatePasses|removeGatePassesOfPeer|readIssuedGatePasses)\b/, 'and it only READS the live passes (listLiveGatePasses): it never writes the book'); 
   const code = noComments(clientStore());

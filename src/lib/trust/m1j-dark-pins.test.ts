@@ -39,11 +39,11 @@ test('DK1 only the joiner\'s sheet imports the joiner\'s new flow (one screen, i
   }
 });
 
-test('DK2 the gate is a literal false in the source, and false when called', () => {
+test('DK2 the gate is Know\'s one switch in the source, and false when called', () => {
   assert.equal(isPassExchangeLive(), false);
   const src = readFileSync(join(SRC, 'lib', 'claim-gates.ts'), 'utf8');
   const body = src.slice(src.indexOf('export function isPassExchangeLive(): boolean {'));
-  assert.match(body, /^export function isPassExchangeLive\(\): boolean \{\s*return false;\s*\}/, 'the body is exactly `return false;`');
+  assert.match(body, /^export function isPassExchangeLive\(\): boolean \{\s*return isKnowLive\(\);\s*\}/, 'the body is exactly Know\'s one switch (know-live.test.ts holds what turns it on)');
 });
 
 test('DK3 control: the pin sees a real importer (an existing shipped module is found)', () => {

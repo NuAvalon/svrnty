@@ -44,5 +44,5 @@ test('F2 a production domain with the opt-in set by mistake, and a dev domain wi
 test('F3 [static] next.config.ts inlines the flag through env, ALWAYS defined, computed by the same helper', () => {
   const src = readFileSync(new URL('../../next.config.ts', import.meta.url), 'utf8');
   assert.match(src, /import \{ beaconDevArtifactsFlag \} from '\.\/src\/lib\/beacon-dev-flag';/);
-  assert.match(src, /env: \{\s*NEXT_PUBLIC_BEACON_DEV_ARTIFACTS: beaconDevArtifactsFlag\(process\.env\),\s*\},/);
+  assert.match(src, /env: \{\s*NEXT_PUBLIC_BEACON_DEV_ARTIFACTS: beaconDevArtifactsFlag\(process\.env\),\n/);
 });

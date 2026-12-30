@@ -76,7 +76,7 @@ async function ack(mailboxId: string, envelopeIds: string[], headers: Record<str
 test('V0 the flag is OFF: isMailboxV2Live() is false, and nothing but a test can turn it on', () => {
   assert.equal(isMailboxV2Live(), false);
   const code = noComments(readFileSync(join(REPO, SRC), 'utf8'));
-  assert.match(/export function isMailboxV2Live\(\)[^{]*\{\s*return false;\s*\}/.exec(code)?.[0] ?? '', /return false/, 'a constant false, no environment read, no storage read');
+  assert.match(code, /export function isMailboxV2Live\(\): boolean \{\s*return isKnowLive\(\);\s*\}/, 'Know\'s one switch and nothing else (know-live.test.ts holds what turns it on)');
 });
 
 test('V1 the id and keypair come from the STORED root: deterministic; absent is null; locked or an unreadable record THROWS (never "none")', async () => {
