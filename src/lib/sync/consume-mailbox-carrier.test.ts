@@ -197,13 +197,13 @@ test('S11 one letter listed under two envelope ids: handed over once, both acked
   assert.deepEqual([r.acked.sort(), c.got.length], [['e0', 'e1'], 1]);
 });
 
-test('S12 dark: only the poll names the seam, no caller passes a carrier, and on the v1 mailbox it is never asked', async () => {
+test('S12 only the poll names the seam, only the app\'s own start (off until Know\'s switch) hands the poll a carrier, and on the v1 mailbox it is never asked', async () => {
   const files = (dir: string): string[] => readdirSync(dir).flatMap((n) => { const p = join(dir, n); return statSync(p).isDirectory() ? files(p) : /\.tsx?$/.test(n) && !/\.test\.tsx?$/.test(n) ? [p] : []; });
   const src = join(__dirname, '../..');
   const naming = files(src).filter((f) => /carrier-seam'/.test(readFileSync(f, 'utf8'))).map((f) => f.slice(src.length + 1)).sort();
   assert.deepEqual(naming, ['lib/sync/consume-mailbox.ts', 'lib/sync/live-book-poll.ts']);
   const passing = files(src).filter((f) => !f.endsWith('live-book-poll.ts') && /CarrierPollPort|buildCarrierSeam/.test(readFileSync(f, 'utf8')));
-  assert.deepEqual(passing, []);
+  assert.deepEqual(passing.map((f) => f.slice(src.length + 1)), ['lib/trust/carrier-app.ts']);
   const c = carrier();
   await poll([await sealed()], () => c.run, { v2: false });
   assert.equal(c.got.length, 0);

@@ -21,10 +21,10 @@ import { loadOwnerNoteSender } from '../../components/notes/notes-keys';
 import { loadOwnerRatchetIdentity, peerRatchetFromCard } from '../messaging/ratchet-keys';
 import { recipientGateFromBook } from './contact-update-gate';
 import { consumeInboundContactUpdates, MISDATED_MAX, type ConsumeSummary } from './consume-mailbox';
-import { _buildConsumeDepsV2WithForTests, createV2PollerState, releaseV2PollerState, tidyAfterCycle } from './live-book-poll';
+import { _buildConsumeDepsV2WithForTests, createV2PollerState, pollLiveBookOnce, releaseV2PollerState, tidyAfterCycle } from './live-book-poll';
 import { _routeV2SendWithLiveForTests } from './v2-send-route';
 import { deriveOwnMailboxV2, type V2GateConfig } from './mailbox-v2-transport';
-import { getNote, initNotesStore, notesStoreOwner } from '../messaging/store';
+import { getNote, listNotesForThread, initNotesStore, notesStoreOwner } from '../messaging/store';
 
 import '../trust/piece2-genesis-register'; // as the app's entry does: a new identity gets its (empty) block list at the mint
 import { admitWithVisibility } from '../contacts/pending-visibility';
@@ -259,8 +259,8 @@ const linked = async (me: Phone, other: Phone): Promise<boolean> => { await ente
 const pairKey = async (me: Phone, other: Phone): Promise<string | null> => { await enter(me); return store.getPairKey(me.fingerprint, other.fingerprint); };
 const rowOf = async (me: Phone, other: Phone) => { await enter(me); const c = await store.getContactByFingerprint(me.fingerprint, other.fingerprint); assert.ok(c); return c; };
 
-/** Send one letter through the real send site planner, with the test-only live flag at the same seam existing tests use. */
-async function sendLetter(sender: Phone, recipient: Phone, body: string, gate: V2GateConfig = GATE): Promise<string> {
+/** Send one letter through the real send site planner, with the test-only live flag at the same seam existing tests use. `gate` null: as an app without the new mailboxes sends it. */
+async function sendLetter(sender: Phone, recipient: Phone, body: string, gate: V2GateConfig | null = GATE): Promise<string> {
   await enter(sender);
   const identity = await store.loadIdentity(sender.fingerprint);
   assert.ok(identity, `${sender.label}'s identity is stored`);
@@ -292,10 +292,7 @@ async function sendLetter(sender: Phone, recipient: Phone, body: string, gate: V
     ownerRatchet,
     peerRatchet,
     fetchImpl: relay.fetchImpl as typeof fetch,
-    v2: { gate },
-    io: {
-      route: (args) => _routeV2SendWithLiveForTests(args, true),
-    },
+    ...(gate ? { v2: { gate }, io: { route: (args: Parameters<typeof _routeV2SendWithLiveForTests>[0]) => _routeV2SendWithLiveForTests(args, true) } } : {}),
   });
   assert.equal(sent.deposited, true, 'the relay accepted the letter');
   return sent.note_id;
@@ -331,6 +328,13 @@ async function expectLetter(phone: Phone, noteId: string, body: string, from: Ph
   assert.equal(note.from_fingerprint, from.fingerprint);
 }
 
+/** The old road KEEPS a letter from somebody blocked, marked held; the reader every screen uses drops it. So: absent, or held and not in that reader's list. */
+async function expectNotShown(phone: Phone, noteId: string): Promise<void> {
+  const note = await noteOn(phone, noteId);
+  if (note === null) return;
+  assert.equal(note.held, true, 'kept only as held');
+  assert.ok(!(await listNotesForThread(note.thread_id)).some((n) => n.note_id === noteId), 'no screen reads it');
+}
 async function expectNoLetter(phone: Phone, noteId: string): Promise<void> {
   assert.equal(await noteOn(phone, noteId), null, 'the letter is not shown on this phone');
 }
@@ -493,6 +497,30 @@ test('M5c Block on one side: not linked there at once, and nothing the other sen
   await expectNoLetter(bo, n);
   assert.deepEqual([polled.polled, polled.notes, polled.gateRefused], [1, 0, { 'unknown-pass': 1 }], 'his phone took it and the gate refused it: her pass has left his book');
   assert.equal(await pending(bo), 0, 'and the relay does not keep it');
+});
+
+/** The app's own poll: the old mailbox and the new one, one after the other. */
+async function pollBoth(phone: Phone) {
+  await enter(phone);
+  const state = createV2PollerState();
+  try {
+    return await pollLiveBookOnce(await store.loadIdentity(phone.fingerprint), {
+      fetchImpl: relay.fetchImpl as typeof fetch, v2: { gate: GATE }, buildDepsV2: (id, o) => _buildConsumeDepsV2WithForTests(id, { ...o, state }, true),
+    });
+  } finally { releaseV2PollerState(state); }
+}
+
+test('M5c2 the OLD road after a Block and after a Remove: with the new mailboxes on, a letter to the old mailbox does not show either', async () => {
+  const blocked = await sendLetter(ann, bo, 'the old way round', null);
+  assert.ok(!seen.posts.at(-1)!.startsWith('mbx2_'), 'control: it went to the old mailbox');
+  await pollBoth(bo);
+  await expectNotShown(bo, blocked);
+  assert.equal((await noteOn(bo, blocked))?.held, true, 'control: this poll does read the old mailbox, it found the letter and kept it as held');
+  const row = await rowOf(bo, ann);
+  await removeContactWithLatch(bo.fingerprint, row.id, ann.fingerprint);
+  const removed = await sendLetter(ann, bo, 'and once more', null);
+  await pollBoth(bo);
+  await expectNotShown(bo, removed);
 });
 
 // ---- The SEALED replay store, made small: one contact can't use it up, and what a person leaves behind in it goes with them. ----

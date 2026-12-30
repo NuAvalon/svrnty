@@ -1,5 +1,5 @@
 // src/lib/sync/v2-send-plan.ts
-// The v2 SEND PLANNER, DARK: nothing calls it yet and the client flag is a constant false. Given a peer, a body, the clock and the gate config it decides a ROUTE, and for v2 builds
+// The v2 SEND PLANNER, DARK: nothing calls it yet and the client flag is false in every shipped app. Given a peer, a body, the clock and the gate config it decides a ROUTE, and for v2 builds
 // the sealed plaintext (the 73-byte frame, then the body) and the address (the peer's v2 mailbox id). PURE: the store, the live latch and the nonce arrive through ports, the clock as
 // an argument. It never returns or logs the pass, keeps nothing between sends (every call re-reads the store and the latch), and builds no frame for a person who is latched.
 //

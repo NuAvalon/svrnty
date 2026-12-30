@@ -1048,7 +1048,7 @@ export async function _buildConsumeDepsV2WithForTests(
   });
 }
 
-/** The v2 cycle's deps, or null (the flag is a constant false today, so this is null in every real run). */
+/** The v2 cycle's deps, or null (the flag is false in every shipped app, so there this is null). */
 export function buildConsumeDepsV2(identity: unknown, opts: { fetchImpl?: typeof fetch; gate?: V2GateConfig; state: V2PollerState; carrier?: CarrierPollPort }): Promise<ConsumeDeps | null> {
   return _buildConsumeDepsV2WithForTests(identity, opts, isMailboxV2Live());
 }

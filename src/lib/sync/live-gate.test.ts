@@ -85,8 +85,8 @@ const code = (f: string): string => readFileSync(join(REPO, f), 'utf8').replace(
 
 /** Every shipped file that NAMES the function, and how each call in it takes the gate. The file that defines it is left out. `null` = named, but not a caller that needs one. */
 const CALLERS: Record<string, { defined: string; users: Record<string, RegExp[] | null> }> = {
-  startLiveBookPolling: { defined: 'src/lib/sync/live-book-poll.ts', users: { 'app/page.tsx': [/startLiveBookPolling\(identity, pollGate\(\)\)/] } },
-  pollLiveBookOnce: { defined: 'src/lib/sync/live-book-poll.ts', users: { 'app/page.tsx': [/pollLiveBookOnce\(identity, pollGate\(\)\)/] } },
+  startLiveBookPolling: { defined: 'src/lib/sync/live-book-poll.ts', users: { 'app/page.tsx': [/startLiveBookPolling\(identity, appPollGate\(\)\)/] } },
+  pollLiveBookOnce: { defined: 'src/lib/sync/live-book-poll.ts', users: { 'app/page.tsx': [/pollLiveBookOnce\(identity, appPollGate\(\)\)/] } },
   sendUnansweredSets: { defined: 'src/lib/sync/send-giver-set.ts', users: { 'src/lib/trust/giver-set-again.ts': [/^ {2}get gate\(\) \{ return liveGate\(\); \},/m] } },
   sendContactUpdate: {
     defined: 'src/lib/sync/send-contact-update.ts',

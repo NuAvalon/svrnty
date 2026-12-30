@@ -639,10 +639,16 @@ test('P3 every IndexedDB database the app opens is accounted for: the app databa
   assert.deepEqual(store.LEGACY_DEVICE_EXTRAS.map((e) => e.name), ['held_shards', 'notes-db', 'biometric']);
 });
 
-test('P4 the verified mark is set in ONE place, not exported, and reached only after a proof (the read-back + the unlock\'s own verify, or sessionOpensOwner)', () => {
+test('P4 the verified mark is set in TWO places, each reached only after a proof: one not exported (the read-back + the unlock\'s own verify, or sessionOpensOwner), one that proves for itself', () => {
   const c = code(SRC);
-  assert.equal([...c.matchAll(/_unlockVerifiedOwners\.add\(/g)].length, 1, 'one place adds an owner to the verified set');
-  const at = c.indexOf('_unlockVerifiedOwners.add(');
+  assert.equal([...c.matchAll(/_unlockVerifiedOwners\.add\(/g)].length, 2, 'two places add an owner to the verified set');
+  assert.deepEqual([...c.matchAll(/_unlockVerifiedOwners = ([^;]+);/g)].map((m) => m[1]), ['new Set()', 'await ownersVerifiedBySession()', 'new Set()'], 'besides that only the unlock fills it, and it is emptied');
+  // proveOwnerInSession is exported, so everything it needs is inside it: the unlock's own verify, a "no" that leaves, and the snapshot check right before the add.
+  const own = c.slice(c.indexOf('export async function proveOwnerInSession('));
+  const proof = own.slice(0, own.indexOf('_unlockVerifiedOwners.add('));
+  assert.ok(proof.length > 0 && proof.length < 900, 'the add is inside proveOwnerInSession');
+  assert.match(proof, /const snap = sealSnapshot\(\);\s*if \(!\(await sessionVerifiesOwner\(owner, \[\]\)\)\) return false; ?[^\n]*\s*try \{ assertLive\(snap\); \} catch \{ return false; \}\s*$/, 'the snapshot, the verify over the key records alone, the snapshot check, then the add');
+  const at = c.lastIndexOf('_unlockVerifiedOwners.add(');
   const fn = c.lastIndexOf('async function ', at);
   assert.match(c.slice(fn, fn + 60), /^async function markVerifiedAndHealOwner\(/, 'inside markVerifiedAndHealOwner');
   assert.doesNotMatch(c, /export[^\n]*markVerifiedAndHealOwner/, 'not exported');

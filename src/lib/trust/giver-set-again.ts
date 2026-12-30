@@ -2,7 +2,7 @@
 // WHEN the giver's set is sent: after the Admit's commit (with its own short wait), and again on app events (unlock, app open, back in front, network back) until it is answered.
 // What is sent, and how often, is decided by sendUnansweredSets over the sealed marks; this file only knows the events and the real ports. No timer repeats anything.
 //
-// DARK: isPassExchangeLive() is a constant false, and then nothing here reads the store or the network.
+// DARK: isPassExchangeLive() is false in every shipped app, and then nothing here reads the store or the network.
 import { isPassExchangeLive } from '@/lib/claim-gates';
 import { ownBuildOrigin } from '@/lib/config/domain';
 import { getContactByFingerprint, giverSetToSend, isPeerLatched, markSetDelivered, onSessionUnlock, readUnansweredSets, type GiverSetDecision } from '@/lib/identity/client-store';

@@ -319,7 +319,7 @@ test('H11 dispose stops the run and leaves no session listener behind', async ()
   assert.equal(lm.held(carrierLockName(A)), false);
 });
 
-test('H8 static: nothing outside tests imports carrier-host (dark until the switch)', () => {
+test('H8 static: only the app\'s own start imports carrier-host (off until Know\'s switch)', () => {
   const walk = (dir: string): string[] => readdirSync(dir).flatMap((n) => {
     const p = join(dir, n);
     return statSync(p).isDirectory() ? (n === 'node_modules' ? [] : walk(p)) : /\.(ts|tsx)$/.test(n) ? [p] : [];
@@ -327,7 +327,7 @@ test('H8 static: nothing outside tests imports carrier-host (dark until the swit
   const importers = [...walk('src'), ...walk('app')]
     .filter((f) => !/\.test\.(ts|tsx)$/.test(f) && !f.endsWith('carrier-host.ts'))
     .filter((f) => /carrier-host['"]/.test(readFileSync(f, 'utf8')));
-  assert.deepEqual(importers, []);
+  assert.deepEqual(importers, ['src/lib/trust/carrier-app.ts']);
 });
 
 test('H12 static: the Know fill hands its filler the periodic check\'s stored time, from this owner\'s clock row', () => {

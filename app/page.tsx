@@ -24,7 +24,7 @@ import { contactRecordToEdge } from '@/lib/trust/contact-edge';
 import { starsOnly } from '@/lib/trust/grow-gate';
 import { subscribeContactChanges } from '@/lib/contacts/contact-events';
 import { startLiveBookPolling } from '@/lib/sync/live-book-poll';
-import { pollGate } from '@/lib/sync/live-gate';
+import { appPollGate, startCarrierInApp } from '@/lib/trust/carrier-app';
 import { withSafetyWrite } from '@/lib/contacts/safety-write';
 import { consentFromRecord, NO_CONSENT } from '@/lib/contacts/share-settings-patch';
 import { distressWentHeldPatch, acceptIntroHeldPatch, addLabelHeldPatch, trustMapEditPatch } from '@/lib/contacts/metadata-patches';
@@ -393,12 +393,15 @@ export default function Home() {
     });
   }, [refreshContacts]);
 
+  // Know's carrier, once per page; off in every shipped app. It follows locks, unlocks and identity switches by itself, so nothing here stops it.
+  useEffect(() => { startCarrierInApp(); }, []);
+
   // Living book + Gate: poll at the shell so a share-link joiner lands while you're
   // on Galaxy / Grow, not only after opening Contacts. Burst after unlock, Grow, and focus.
   const livePollRef = useRef<{ burst: (ms?: number) => void; keepSteady: (on: boolean) => void } | null>(null);
   useEffect(() => {
     if (!identity?.identity?.fingerprint) return;
-    const handle = startLiveBookPolling(identity, pollGate());
+    const handle = startLiveBookPolling(identity, appPollGate());
     livePollRef.current = handle;
     handle.burst(12_000);
     // Dark until the pass exchange is live: my side of a new link goes out again on the same events, until it is answered.
@@ -848,7 +851,7 @@ export default function Home() {
                 onGrow={() => setGrowOpen(true)}
                 onRefresh={async () => {
                   const { pollLiveBookOnce } = await import('@/lib/sync/live-book-poll');
-                  const status = await pollLiveBookOnce(identity, pollGate());
+                  const status = await pollLiveBookOnce(identity, appPollGate());
                   await refreshContacts();
                   return status;
                 }}

@@ -1,7 +1,7 @@
 // src/lib/sync/v2-send-route.ts
 // The SITE-FACING v2 route helper, DARK: the ONE place a send site asks "which way does this message go", and the ONLY caller of planV2Send (pinned). It owns every rule a site must not get
 // wrong, so no site can:
-//   - dark: no gate config, or the live flag false (it is a constant false) -> v1 with ZERO reads (no store read, no latch query, the real ports are not even loaded);
+//   - dark: no gate config, or the live flag false (as in every shipped app) -> v1 with ZERO reads (no store read, no latch query, the real ports are not even loaded);
 //   - a classical owner or a keyless / legacy peer (not a durable id at all) -> v1: they have no v2 and cannot be latched, and this is an explicit, tested decision made here once;
 //   - a TYPO of a canonical id (it trims and lower-cases to 64 hex but is not that) THROWS: a caller bug, never v1, so a typo of a blocked person's id cannot slip past the latch;
 //   - the planner's routes map 1:1 (v2 -> v2, v1-no-pass -> v1, none-latched -> blocked, hold -> hold);
@@ -62,7 +62,7 @@ export function routeV2Send(a: RouteArgs): Promise<SiteRoute> {
   return routeWith(a, isMailboxV2Live());
 }
 
-/** TESTS ONLY: the route helper with the live flag forced, so a test can reach the v2 paths (the production flag is a constant false). No shipped file references this. */
+/** TESTS ONLY: the route helper with the live flag forced, so a test can reach the v2 paths (the flag is false in every shipped app). No shipped file references this. */
 export function _routeV2SendWithLiveForTests(a: RouteArgs, live: boolean): Promise<SiteRoute> {
   return routeWith(a, live);
 }

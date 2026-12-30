@@ -68,7 +68,20 @@ function* inOrder(queues: Map<string, number[]>, cells: Cell[], busy: Map<string
   }
 }
 
-export function createCarrierTransport(deps: CarrierTransportDeps) {
+/**
+ * What was sent in the current minute. The relay counts per network address, not per transport: whoever builds a second transport in one page (a lock and an unlock,
+ * another identity) hands the same window on, or the two together send more than the relay takes. Counts and a time only, no address. A reload starts a new one.
+ */
+export interface SendingWindow {
+  windowEnd: number;
+  used: number;
+  usedBytes: number;
+  /** Two mailboxes in a row answered "busy": nothing more in this window. */
+  stopped: boolean;
+}
+export const newSendingWindow = (): SendingWindow => ({ windowEnd: -Infinity, used: 0, usedBytes: 0, stopped: false });
+
+export function createCarrierTransport(deps: CarrierTransportDeps, w: SendingWindow = newSendingWindow()) {
   // A reserve that can't be kept would hold every bulk cell for ever, or none: refused here, at the start.
   const whole = (n: number, min: number) => Number.isInteger(n) && n >= min;
   if (!whole(deps.smallReserveCells, 1) || !whole(deps.smallBodyMaxBytes, 1) || !whole(deps.smallSealedMax, 0)) throw new Error('the small-cell reserve needs whole numbers');
@@ -78,20 +91,16 @@ export function createCarrierTransport(deps: CarrierTransportDeps) {
   const resting = new Map<string, number>();
   /** How often in a row a mailbox answered "busy". */
   const busy = new Map<string, number>();
-  let windowEnd = -Infinity;
-  let used = 0;
-  let usedBytes = 0;
   let previous429: string | undefined;
-  let stopped = false;
 
   function full(now: number) {
-    return now < windowEnd && (stopped || used >= deps.maxPerWindow);
+    return now < w.windowEnd && (w.stopped || w.used >= deps.maxPerWindow);
   }
 
   // The one room question, asked by send() before each request and by depositBatch before a large cell is sealed:
   // no room now for a body of `size` bytes with room for `keepCells` small cells kept after it.
   function noRoom(now: number, size: number, keepCells: number) {
-    return full(now) || (now < windowEnd && (used + 1 + keepCells > deps.maxPerWindow || usedBytes + size + keepCells * deps.smallBodyMaxBytes > deps.maxBytesPerWindow));
+    return full(now) || (now < w.windowEnd && (w.used + 1 + keepCells > deps.maxPerWindow || w.usedBytes + size + keepCells * deps.smallBodyMaxBytes > deps.maxBytesPerWindow));
   }
 
   // The shortest large cell send() held for lack of room, and the window it was held in. Room only shrinks inside a window,
@@ -99,7 +108,7 @@ export function createCarrierTransport(deps: CarrierTransportDeps) {
   // itself, not to a time: a clock set back ends the window, and the memory with it.
   let heldLarge: { windowEnd: number; length: number } | undefined;
   function heldBefore(length: number) {
-    return heldLarge !== undefined && heldLarge.windowEnd === windowEnd && length >= heldLarge.length;
+    return heldLarge !== undefined && heldLarge.windowEnd === w.windowEnd && length >= heldLarge.length;
   }
 
   function count(reason: Reason) {
@@ -143,7 +152,7 @@ export function createCarrierTransport(deps: CarrierTransportDeps) {
     const start = deps.now();
     const deadline = start + deps.callBudgetMs;
     // No window or rest can end further ahead than its own length. One that does was set before the clock went back, and would hold everything for as long as the clock jumped.
-    if (windowEnd > start + deps.windowMs) windowEnd = -Infinity;
+    if (w.windowEnd > start + deps.windowMs) w.windowEnd = -Infinity;
     for (const [box, until] of resting) if (until <= start || until > start + deps.restMs) resting.delete(box);
     const budget = new Promise<never>((_, reject) => {
       timer = setTimeout(() => reject(expired), deps.callBudgetMs);
@@ -182,33 +191,33 @@ export function createCarrierTransport(deps: CarrierTransportDeps) {
       if (roomless || at < rest) {
         if (repeat) break;
         if (roomless && !small && !full(at)) {
-          heldLarge = heldLarge?.windowEnd === windowEnd ? { windowEnd, length: Math.min(heldLarge.length, sealedLength) } : { windowEnd, length: sealedLength };
+          heldLarge = heldLarge?.windowEnd === w.windowEnd ? { windowEnd: w.windowEnd, length: Math.min(heldLarge.length, sealedLength) } : { windowEnd: w.windowEnd, length: sealedLength };
         }
         count('deferred');
-        return { mailboxAck: false, deferred: true, holdUntil: roomless ? windowEnd : rest };
+        return { mailboxAck: false, deferred: true, holdUntil: roomless ? w.windowEnd : rest };
       }
-      if (at >= windowEnd) {
-        windowEnd = at + deps.windowMs;
-        used = 0;
-        usedBytes = 0;
-        stopped = false;
+      if (at >= w.windowEnd) {
+        w.windowEnd = at + deps.windowMs;
+        w.used = 0;
+        w.usedBytes = 0;
+        w.stopped = false;
         previous429 = undefined;
       }
-      const chargedWindow = windowEnd;
-      used++;
-      usedBytes += size; // counted as it leaves: the relay counts a request that fails or times out too
+      const chargedWindow = w.windowEnd;
+      w.used++;
+      w.usedBytes += size; // counted as it leaves: the relay counts a request that fails or times out too
       charged();
       const status = await post(body, call.deadline - at, call.budget);
       if (status === 'network' || status === 'timeout') {
-        if (windowEnd === chargedWindow) previous429 = undefined;
+        if (w.windowEnd === chargedWindow) previous429 = undefined;
         count(status);
         if (status === 'network' && !repeat && !full(call.time())) continue;
         break;
       }
 
       const answered = deps.now();
-      if (windowEnd === chargedWindow) {
-        if (status === 429 && previous429 && previous429 !== box) stopped = true;
+      if (w.windowEnd === chargedWindow) {
+        if (status === 429 && previous429 && previous429 !== box) w.stopped = true;
         previous429 = status === 429 ? box : undefined;
       }
       if (status === 200) {
@@ -252,7 +261,7 @@ export function createCarrierTransport(deps: CarrierTransportDeps) {
       const queues = new Map<string, number[]>();
       for (const [index, cell] of cells.entries()) {
         if (full(time())) {
-          defer(index, windowEnd);
+          defer(index, w.windowEnd);
           continue;
         }
         try {
@@ -290,7 +299,7 @@ export function createCarrierTransport(deps: CarrierTransportDeps) {
         const reply = replies[index];
         const now = time();
         if (full(now)) {
-          for (const i of pending) defer(i, windowEnd);
+          for (const i of pending) defer(i, w.windowEnd);
           break;
         }
         const until = resting.get(box);
@@ -315,8 +324,8 @@ export function createCarrierTransport(deps: CarrierTransportDeps) {
             const n = deps.storedSize(cell.sealed.length);
             if (Number.isInteger(n) && n >= 0) lower = n;
           } catch { /* no early answer */ }
-          if (lower !== undefined && at < windowEnd && (heldBefore(cell.sealed.length) || noRoom(at, lower, deps.smallReserveCells))) {
-            defer(index, windowEnd);
+          if (lower !== undefined && at < w.windowEnd && (heldBefore(cell.sealed.length) || noRoom(at, lower, deps.smallReserveCells))) {
+            defer(index, w.windowEnd);
             continue;
           }
         }
@@ -340,7 +349,7 @@ export function createCarrierTransport(deps: CarrierTransportDeps) {
     } catch (error) {
       if (error === expired) {
         count('budget');
-        for (const i of pending) defer(i, Math.max(windowEnd, call?.deadline ?? 0));
+        for (const i of pending) defer(i, Math.max(w.windowEnd, call?.deadline ?? 0));
       } else count('dependency-error');
     } finally {
       call?.close();
@@ -379,7 +388,7 @@ export function createCarrierTransport(deps: CarrierTransportDeps) {
         const now = time();
         const until = resting.get(box);
         if (full(now) || failed.has(box) || (until !== undefined && now < until)) {
-          defer(index, full(now) ? windowEnd : until ?? now);
+          defer(index, full(now) ? w.windowEnd : until ?? now);
           continue;
         }
         failed.add(box);
@@ -415,7 +424,7 @@ export function createCarrierTransport(deps: CarrierTransportDeps) {
     } catch (error) {
       if (error === expired) {
         count('budget');
-        for (const i of pending) defer(i, Math.max(windowEnd, call?.deadline ?? 0));
+        for (const i of pending) defer(i, Math.max(w.windowEnd, call?.deadline ?? 0));
       } else count('dependency-error');
     } finally {
       call?.close();

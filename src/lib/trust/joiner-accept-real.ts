@@ -1,6 +1,6 @@
 // src/lib/trust/joiner-accept-real.ts
 // The real outside calls behind acceptJoinerSheet (joiner-accept.ts holds the rules and imports none of these). The set is made only while
-// isPassExchangeLive() is true, and that is a constant false until M5 (claim-gates.ts): until then this file reaches the pass book's writer never.
+// isPassExchangeLive() is true, and that is false in every shipped app (know-live.ts): there this file reaches the pass book's writer never.
 import { isPassExchangeLive } from '@/lib/claim-gates';
 import { withOwnMailboxV2 } from '@/lib/sync/mailbox-v2-transport';
 import { fireTrustEvidenceChange, joinerSetIsStored, joinerSetRows, makeFreshJoinerSet } from '@/lib/identity/client-store';
