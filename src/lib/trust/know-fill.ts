@@ -93,7 +93,8 @@ export interface KnowFill {
   filler: KnowFiller;
   receiver: KnowReceiver;
   sender: KnowSender;
-  /** The key list with the hold in front of it. Whoever builds the carrier gives it THIS as its key provider. */
+  /** The key list with the hold in front of it, for Know's own plans. NEVER the carrier's key provider: it answers "no key sets" while a key is unsettled or a read fails,
+   *  and to the carrier that means the pair is over (the row goes, with what waits in it: no-keys-answer.test.ts). The carrier gets the plain list, which throws. */
   keySets(peer: string): Promise<CarrierKeySets | null>;
   /** The key list as the wiring's plan for `viewer` reads it: "unsettled" from the book that plan read. No such plan in progress: no key sets. */
   planKeySets(peer: string, viewer?: string): Promise<CarrierKeySets | null>;

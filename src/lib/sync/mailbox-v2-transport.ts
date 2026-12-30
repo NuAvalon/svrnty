@@ -1,6 +1,6 @@
 // src/lib/sync/mailbox-v2-transport.ts
 // The v2 CLIENT TRANSPORT, DARK. The owner's v2 mailbox id and auth keypair come from the stored root; a poll and an ack are signed for it; and the GATE the client applies to every
-// envelope it opens: the client is the authority, the relay only a filter. Nothing imports this yet, and the flag below is a constant false.
+// envelope it opens: the client is the authority, the relay only a filter. Nothing imports this yet, and the flag below is false in every shipped app.
 //
 // The poll set is the CURRENT (generation, counter) id only (rotation, which must drain the old id before its secret is dropped, is a later slice). A v2 mailbox is hybrid-only: anything
 // that is not a hybrid package is a policy drop, and a failed hybrid open never falls back to the classical leg (that would bypass the gate).

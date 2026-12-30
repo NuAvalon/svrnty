@@ -506,6 +506,21 @@ async function sessionVerifiesOwner(owner: string, contactRows: Array<Record<str
   return false;
 }
 
+/**
+ * The unlock's own proof, asked again for ONE owner: an identity made, restored or imported after the unlock had no row to open then, so the unlock could not verify it.
+ * True = a sealed KEY record of this owner opens under the open key, and the owner counts as verified from here on. Contact rows are not asked: one that was saved after a
+ * mistyped passphrase is sealed under the typo and would prove it. Nothing else can make it true, and it writes nothing itself. A lock or another unlock in between: false, nobody is added. A read that fails throws.
+ */
+export async function proveOwnerInSession(owner: string): Promise<boolean> {
+  if (isOwnerVerifiedBySession(owner)) return true;
+  if (!isSessionUnlocked()) return false;
+  const snap = sealSnapshot();
+  if (!(await sessionVerifiesOwner(owner, []))) return false; // key records only
+  try { assertLive(snap); } catch { return false; }
+  _unlockVerifiedOwners.add(owner); // in the same step as the check above
+  return true;
+}
+
 /** Reads only, and never throws into unlock: any failure means nobody is verified, so nothing is written. */
 async function ownersVerifiedBySession(): Promise<Set<string>> {
   const verified = new Set<string>();

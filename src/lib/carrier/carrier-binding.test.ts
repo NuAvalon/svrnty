@@ -195,7 +195,7 @@ test('B11 an envelope longer than the size announced for its class is not sent (
   await ok.deps.sealForBox(cellOf(SMALL), MBX);
 });
 
-test('B12 static: dark (nothing outside tests imports the binding), no v1 sender, the v2 seal only', () => {
+test('B12 static: only the app\'s own start imports the binding, no v1 sender, the v2 seal only', () => {
   const src = readFileSync(join(process.cwd(), 'src/lib/carrier/carrier-binding.ts'), 'utf8');
   assert.match(src, /sealForV2Box/, 'the v2 seal');
   assert.doesNotMatch(src, /sealLivingBookHybrid|sendNoteToPeer|send-note|retry-queue/, 'no v1 sender, no v1 seal');
@@ -210,7 +210,7 @@ test('B12 static: dark (nothing outside tests imports the binding), no v1 sender
     }
   };
   walk(join(process.cwd(), 'src'));
-  assert.deepEqual(users, [], 'dark: no app file names the binding');
+  assert.deepEqual(users.map((p) => p.slice(process.cwd().length + 1)), ['src/lib/trust/carrier-app.ts'], 'the app\'s own start alone, off until Know\'s switch');
 });
 
 test('B14 the byte limit must hold the largest body this binding can post (its largest envelope inside {mailbox_id, blob}, escaping included), else it does not construct', async () => {

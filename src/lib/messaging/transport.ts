@@ -109,7 +109,7 @@ export type SendNoteToPeerArgs = {
   retryRandom?: () => number;
   /**
    * DARK (4d-2): the explicit switch for a v2 (gated) send. Absent = today's v1 send, byte for byte, and the route helper is never called. Nothing in the app passes it; it also needs the live
-   * flag, which is a constant false. `ports` is a test seam for the store and latch readers.
+   * flag, which is false in every shipped app. `ports` is a test seam for the store and latch readers.
    */
   v2?: { gate: RouteGate; ports?: RoutePorts };
   /** Test seam: the stores this flow writes through. Defaults are the real encrypted IndexedDB stores. */
