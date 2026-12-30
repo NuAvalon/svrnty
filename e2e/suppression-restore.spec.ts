@@ -1,9 +1,9 @@
 import { deleteList } from './helpers/delete-suppression-list';
 import { confirmRecovery } from './fixtures/confirm-recovery';
 import { test, expect, type Browser, type Page } from '@playwright/test';
-import { execFileSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import { unpackVault } from '../src/lib/sync/vault';
+import { bundleForPage } from './helpers/bundle-for-page';
 
 // The owner's blocks, groups and removed contacts travel in the password-sealed vault and come back on a new device, in a REAL browser: real IndexedDB, the real sealed rows, the real export
 // dialog and the real restore screen. The page is driven through a small esbuild-bundled harness that calls the app's own store functions; nothing is stubbed.
@@ -26,7 +26,7 @@ const LEFT_OUT_SENTENCE = "This backup doesn't include your list of blocked and 
 
 // circomlibjs is reached by client-store only through a dynamic import() on the flagged beacon path; esbuild must resolve it at build time and these harnesses never call it.
 const bundle = (file: string): string =>
-  execFileSync('node_modules/.bin/esbuild', [file, '--bundle', '--format=iife', '--platform=browser', '--alias:@=./src', '--external:circomlibjs'], { encoding: 'utf8', maxBuffer: 32 * 1024 * 1024 });
+  bundleForPage(file);
 
 async function mint(page: Page, name: string) {
   await page.goto(APP);

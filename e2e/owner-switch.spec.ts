@@ -1,5 +1,5 @@
 import { test, expect, type Page } from '@playwright/test';
-import { execFileSync } from 'node:child_process';
+import { bundleForPage } from './helpers/bundle-for-page';
 
 // The harness is injected with addScriptTag, which the page's script policy refuses, as it should.
 test.use({ bypassCSP: true });
@@ -12,7 +12,7 @@ test.use({ bypassCSP: true });
  */
 const VARIANT = (process.env.OWNER_SWITCH_VARIANT === 'bare' ? 'bare' : 'mount') as 'bare' | 'mount';
 const bundle = (file: string): string =>
-  execFileSync('node_modules/.bin/esbuild', [file, '--bundle', '--format=iife', '--platform=browser', '--alias:@=./src', '--jsx=automatic', '--define:process.env.NODE_ENV="development"', '--external:circomlibjs'], { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 });
+  bundleForPage(file, ['--jsx=automatic', '--define:process.env.NODE_ENV="development"']);
 
 async function mount(page: Page, which: 'relay' | 'held', variant: 'bare' | 'mount') {
   await page.goto('/');

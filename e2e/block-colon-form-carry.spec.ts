@@ -1,12 +1,12 @@
 import { confirmRecovery } from './fixtures/confirm-recovery';
 import { test, expect, type Browser, type Page } from '@playwright/test';
-import { execFileSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import { generateKey, readPrivateKey, decryptKey } from 'openpgp';
 import { signIdentityCard } from '../src/lib/identity/identity-card-sign';
 import { generatePQKeypairBundle, uint8ToBase64 } from '../src/lib/crypto/pq';
 import { mintCanonicalFingerprint } from '../src/lib/identity/fingerprint';
 import { unpackVault } from '../src/lib/sync/vault';
+import { bundleForPage } from './helpers/bundle-for-page';
 
 // The harness is injected with addScriptTag, which the page's script policy refuses, as it should.
 test.use({ bypassCSP: true });
@@ -26,7 +26,7 @@ const APP = new URL('/', process.env.PLAYWRIGHT_BASE_URL || 'http://localhost:30
 const NOTICE = 'suppression-left-out-notice';
 
 const bundle = (file: string): string =>
-  execFileSync('node_modules/.bin/esbuild', [file, '--bundle', '--format=iife', '--platform=browser', '--alias:@=./src', '--external:circomlibjs'], { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 });
+  bundleForPage(file);
 
 async function genesis(page: Page, name: string) {
   await page.goto('/');
