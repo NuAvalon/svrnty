@@ -168,6 +168,38 @@ export interface ClaimArgs {
 
 export type SettleArgs = Omit<ClaimArgs, 'keepUntilEpoch'>;
 
+/** One letter of a page: what claim() is asked with, without the clock, which is read once for the page. */
+export type PageLetter = Omit<ClaimArgs, 'nowEpoch'>;
+
+/**
+ * What takePage() says about one letter. 'taken' = its mark is on disk, in the same commit as what `write` put there. 'repeat' = claim()'s 'duplicate'. 'store-full' = where claim() throws because
+ * the store is full of live records. 'left' = `write` chose not to keep it, and no mark was written.
+ */
+export type PageAnswer = 'taken' | 'repeat' | 'busy' | 'pass-full' | 'store-full' | 'left';
+
+/** One mark to be written: only if its place still holds exactly `expected` (null = empty). `sealed` is sealed for `key`. */
+export interface PageMark {
+  key: string;
+  expected: unknown | null;
+  sealed: unknown;
+}
+
+/**
+ * How `write` ended. 'ok' = ONE commit holds the marks of the `kept` letters and everything `write` wanted beside them. 'mark' / 'salt' = that place, or the salt row, was no longer what was read: nothing was
+ * written. 'stop' = `write` gave up for a reason of its own, and nothing was written.
+ */
+export type PageWrite = { end: 'ok'; kept: readonly number[] } | { end: 'mark' | 'salt' | 'stop' };
+
+export interface TakePageArgs {
+  letters: readonly PageLetter[];
+  nowEpoch: number;
+  /**
+   * Commit the page. `free` = the letters (by index) whose mark may be written; `mark` seals the marks of those it keeps, and must be awaited BEFORE the transaction opens. The commit compares `token` with
+   * the salt row and every mark's place, all in one transaction. A throw is a fault: nothing was decided. It may be called more than once.
+   */
+  write: (free: readonly number[], mark: (kept: readonly number[]) => Promise<PageMark[]>, token: ClaimSaltToken) => Promise<PageWrite>;
+}
+
 export interface TidyArgs {
   /** null = nobody has checked this phone's clock now: nothing counts as expired, and only the rows of passes that have left go. */
   nowEpoch: number | null;
@@ -180,6 +212,11 @@ export interface TidyArgs {
 export interface GateClaimStore {
   claim(a: ClaimArgs): Promise<ClaimAnswer>;
   settle(a: SettleArgs): Promise<void>;
+  /**
+   * claim() and settle() for a whole page at once: the marks are written as 'done', by `write`, in ONE commit with the letters themselves. A mark that is already there gets the answer claim() gives. null =
+   * `write` stopped. A page with nothing to keep never calls `write`. Throws on every fault, as claim() does, and then no mark was written.
+   */
+  takePage(a: TakePageArgs): Promise<PageAnswer[] | null>;
   /**
    * Delete this owner's expired rows AND its corrupt rows, opening at most CLAIM_PRUNE_BUDGET, and return how many were deleted. It walks ONLY the owner's own key range (rows of another identity
    * are sealed under another key and would all look corrupt). A corrupt row is deleted, not thrown on: one bad row must not stall every claim at the cap; the cost is that one hash's replay
@@ -581,6 +618,85 @@ export function createGateClaimStore(deps: ClaimDeps): GateClaimStore {
         if ((await rows.cas(key, raw, await deps.seal({ ...rec, st: 'done' }, key))) === 'ok') return; // NO token: the one write path without the salt expectation (a settle under a stale salt finds no row)
       }
       throw new Error('the replay settle kept changing under it');
+    },
+
+    async takePage(a) {
+      if (!a || !Array.isArray(a.letters) || typeof a.write !== 'function') throw new Error('the page needs its letters and its write');
+      for (const l of a.letters) checkArgs({ ...l, nowEpoch: a.nowEpoch }, true);
+      const { letters, nowEpoch } = a;
+      for (let attempt = 0; attempt < CLAIM_MAX_ATTEMPTS; attempt++) {
+        await ensureSalt();
+        // every key, the prefix and the token come out of ONE withSalt call, as in claim()
+        const { value, token } = withSalt((s) => ({ prefix: claimPrefix(owner, s), keys: letters.map((l) => claimKeyHex(s, l.passId, l.nonce)).join(' '), tags: letters.map((l) => claimPassTagHex(s, l.passId)).join(' ') }));
+        const prefix = value.prefix;
+        const keys = value.keys.split(' ').map((k) => `${prefix}${k}`);
+        const tags = value.tags.split(' ');
+        const there: unknown[] = await Promise.all(keys.map((k) => rows.get(k)));
+        let total = await rows.count(prefix);
+        if (total + there.filter((raw) => raw === null).length > cap) {
+          await prune(nowEpoch); // it may take one of the rows just read: then the commit loses on that place, and the page is asked again
+          total = await rows.count(prefix);
+        }
+        const answers: PageAnswer[] = [];
+        const free: number[] = [];
+        const inPage = new Set<string>();
+        const more = new Map<string, number>(); // new rows this page adds, per pass
+        for (let i = 0; i < letters.length; i++) {
+          const raw = there[i];
+          let answer: PageAnswer | null = inPage.has(keys[i]) ? 'repeat' : null; // the same letter twice in one page
+          if (answer === null && raw !== null) {
+            const plain = await deps.open(raw, keys[i]); // a throw here is a FAULT of the engine or a lock: nothing is decided for the page
+            let rec: ClaimRecord | null = null;
+            try {
+              rec = plain === null ? null : parseRecord(plain);
+            } catch {
+              rec = null;
+            }
+            // A corrupt mark holds back its OWN letter, never the page: it stays at the mailbox until tidy() or a prune has taken the row away.
+            if (rec === null) answer = 'busy';
+            else if (rec.until > nowEpoch) {
+              if (rec.st === 'done') answer = 'repeat';
+              else if (rec.leaseUntil > deps.now()) answer = 'busy';
+              else if (rec.env !== letters[i].env) answer = 'repeat';
+            }
+          }
+          if (answer === null && raw === null) {
+            const mine = more.get(tags[i]) ?? 0;
+            const added = [...more.values()].reduce((n, x) => n + x, 0);
+            if (total + added >= pressure && held?.prefix === prefix && (held.of.get(tags[i]) ?? 0) + mine >= share) answer = 'pass-full';
+            else if (total + added >= cap) answer = 'store-full';
+            else more.set(tags[i], mine + 1);
+          }
+          if (answer === null) {
+            inPage.add(keys[i]);
+            free.push(i);
+          }
+          answers.push(answer ?? 'left');
+        }
+        if (free.length === 0) return answers;
+        const mayWrite = new Set(free);
+        const wrote = await a.write(
+          free,
+          (kept) => {
+            if (!kept.every((i) => mayWrite.has(i)) || new Set(kept).size !== kept.length) throw new Error('the page may only mark letters that are free');
+            return Promise.all(kept.map(async (i) => ({ key: keys[i], expected: there[i], sealed: await deps.seal({ st: 'done', until: letters[i].keepUntilEpoch, leaseUntil: 0, env: letters[i].env, by: tags[i] }, keys[i]) })));
+          },
+          token,
+        );
+        if (wrote.end !== 'ok') {
+          if (wrote.end === 'stop') return null;
+          if (wrote.end === 'salt') staleFault(token);
+          continue; // 'mark': another tab was faster for one of them, so every place is asked again
+        }
+        for (const i of wrote.kept) {
+          answers[i] = 'taken';
+          if (there[i] !== null) continue; // taken over: the row was counted when it was made
+          if (meanwhile) meanwhile.set(keys[i], tags[i]);
+          else if (held?.prefix === prefix) one(held.of, tags[i], 1);
+        }
+        return answers;
+      }
+      throw new Error('the page kept changing under it');
     },
 
     prune,

@@ -784,7 +784,9 @@ const shipped = (): string[] => {
 
 test('D2 dark: the ONE shipped importer of the claim store is client-store.ts, the glue (slice RS-2a-2; slice RS-3 wires the session and edits this pin)', () => {
   const users = shipped().filter((f) => f !== 'src/lib/sync/gate-claim-store.ts' && /gate-claim-store/.test(readFileSync(join(REPO, f), 'utf8')));
-  assert.deepEqual(users, ['src/lib/identity/client-store.ts']);
+  assert.deepEqual(users, ['src/lib/identity/client-store.ts', 'src/lib/sync/inbox-queue.ts']);
+  // The queue's pure half names it for its TYPES only: it can't make a store.
+  assert.deepEqual(readFileSync(join(REPO, 'src/lib/sync/inbox-queue.ts'), 'utf8').match(/^import .*gate-claim-store.*$/gm)?.map((l) => l.startsWith('import type ')), [true]);
 });
 
 test('D3 no export, backup or vault path names the claim rows or the claim module: a claim row cannot ride a backup (client-store.ts holds the glue since RS-2a-2, so the export FUNCTIONS in it are pinned by gate-claim-glue.test.ts G17, and the closed call lists by export-excludes-sealed-rows X1-X4)', () => {
@@ -1160,7 +1162,7 @@ test('SD9 source pin: saltBytes is gone, every claimKeyHex( / claimPrefix( call 
     }
     spans.push([m.index!, i]);
   }
-  assert.equal(spans.length, 7, 'withSalt is the way in: tidy (its prefix, and the tags of the book), prune, claim, settle, rotateSalt, sweepOrphans (purge reads no salt: it deletes the owner range)');
+  assert.equal(spans.length, 8, 'withSalt is the way in: tidy (its prefix, and the tags of the book), prune, claim, settle, takePage, rotateSalt, sweepOrphans (purge reads no salt: it deletes the owner range)');
   for (const m of src.matchAll(/\b(claimKeyHex|claimPassTagHex|claimPrefix)\(/g)) {
     if (/function\s*$/.test(src.slice(Math.max(0, m.index! - 16), m.index!))) continue; // the exported definitions
     assert.ok(spans.some(([a, b]) => m.index! > a && m.index! < b), `${m[1]}( at ${m.index} is outside every withSalt callback`);
