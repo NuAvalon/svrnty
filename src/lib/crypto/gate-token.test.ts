@@ -27,7 +27,6 @@ import {
   gateStored,
   gateInnerMac,
   verifyGateInnerMac,
-  gateEpochMs,
   epochAt,
 } from './gate-token';
 
@@ -239,8 +238,7 @@ test('G9 purity: the module does no I/O, reads no clock, no environment, no rand
   assert.deepEqual([pass, nonce, body].map(bytesToHex), before.map(bytesToHex), 'verify changed none of its inputs');
 });
 
-test('G10 the epoch LENGTH is not chosen: gateEpochMs() refuses until it is; epochAt is floor(now / length) with exact boundaries and refuses a bad length or time', () => {
-  assert.throws(() => gateEpochMs(), /not chosen/, 'the epoch length is an open decision and the code refuses to guess it');
+test('G10 the epoch LENGTH is not in this module (its one place is live-gate.ts); epochAt is floor(now / length) with exact boundaries and refuses a bad length or time', () => {
   assert.equal(epochAt(0, 1000), 0);
   assert.equal(epochAt(999, 1000), 0);
   assert.equal(epochAt(1000, 1000), 1);

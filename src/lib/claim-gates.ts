@@ -14,6 +14,7 @@
 // updates the test in the same change, so CI enforces copy ⇔ reality.
 
 import { isDevBuild } from './satellite/satellite-base-url';
+import { isKnowLive } from './trust/know-live';
 
 // The honest-signal barrel: re-export the biometric gate so every claim gate imports from ONE module.
 // (biometric-seam exports pure, node-safe helpers — no JSX — so this is a plain function re-export.)
@@ -21,6 +22,7 @@ export { isBiometricSeamLive } from '../components/biometric/biometric-seam';
 // Trust lines as the trust map's trust layer: its body lives beside the pure chord code that reads it (see that module).
 export { isTrustLinesLive } from './trust/trust-lines-live';
 export { isKnowLinesLive } from './trust/know-lines-live';
+export { isKnowLive } from './trust/know-live';
 
 /**
  * ML-KEM-1024 post-quantum ENCRYPTION (encapsulation) is wired into the send/seal path.
@@ -169,13 +171,11 @@ export function isRelayMigrateLive(): boolean {
  * PASS EXCHANGE (M1j-M5): the joiner's Accept makes a set (a pass issued to the giver, its id and seq, and the pair key K), commits it with the contact, and
  * carries it in the answer.
  *
- * FALSE today: M1j builds the joiner's side, but the giver's side (M2: store the carried set at Admit) and the frame side (M3: take the giver's pass from a frame) are
- * not built, so a set made now would be stored on one side only. While false, the Accept makes NO set, writes no pass and carries none: the sheet and the
- * contact work as approved, and the answer leaves without a set (plan v8, the "old joiner" row). Not before backups carry the links (identity/links-backup.ts). Flip to true ONLY with M5 (two devices,
- * headless, mutual both ways) under its own review, and update claim-gates.test.ts in the same change.
+ * FALSE in every shipped app: the value is Know's one switch (trust/know-live.ts), so a set is never made without the gated mailbox that carries it. While false, the
+ * Accept makes NO set, writes no pass and carries none: the sheet and the contact work as approved, and the answer leaves without a set (plan v8, the "old joiner" row).
  */
 export function isPassExchangeLive(): boolean {
-  return false;
+  return isKnowLive();
 }
 
 /**

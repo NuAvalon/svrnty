@@ -1,6 +1,8 @@
 // src/lib/trust/know-lines-live.ts
+import { isKnowLive } from './know-live';
+
 /**
- * KNOW LINES are the trust map's Know layer. FALSE today.
+ * KNOW LINES are the trust map's Know layer. FALSE in every shipped app: the value is Know's one switch (know-live.ts).
  *
  * When true, the Know chords between my contacts come ONLY from the ties in the tables my contacts sent me (know-ties.ts:
  * a pair is there when each of the two shows the other, to me), and the older disclosed_circle path is not read at all
@@ -14,5 +16,5 @@
  * three identities. Update claim-gates.test.ts in the same change.
  */
 export function isKnowLinesLive(): boolean {
-  return false;
+  return isKnowLive();
 }

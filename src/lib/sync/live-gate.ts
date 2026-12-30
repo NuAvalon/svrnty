@@ -4,15 +4,19 @@
 // DARK: while the live flag is false, or the epoch isn't decided, there is no gate, and the callers leave the option out: their call is then the same call as without this file.
 // A sender that forgets it breaks nothing and turns nothing red: it takes the old road, to the mailbox computed from the person's fingerprint. live-gate.test.ts is the alarm for that.
 import { RELAY_ENVELOPE_HOLD_MS } from '@/lib/relay/relay-hold';
+import { isKnowTestBuild } from '@/lib/trust/know-live';
 import { checkConfig, isMailboxV2Live, type V2GateConfig } from './mailbox-v2-transport';
 
 /** How long one epoch lasts. null = not decided, and then there is no gate, whatever the live flag says. Both ends must use the same number, so it is hard to change once it's in use. */
 export const GATE_EPOCH_MS: number | null = null;
+/** The epoch of a TEST BUILD only (trust/know-live.ts), so test phones can write to each other before the real number is decided. It binds no shipped app. */
+export const TEST_BUILD_EPOCH_MS = 7 * 24 * 60 * 60 * 1000;
+const epochNow = (): number | null => GATE_EPOCH_MS ?? (isKnowTestBuild() ? TEST_BUILD_EPOCH_MS : null);
 
 export type GateSource = () => V2GateConfig | undefined;
 
 /** A letter lives as long as the relay holds it: the relay's own constant, never a second number. The arguments are a test seam. */
-export function liveGate(live: boolean = isMailboxV2Live(), epochMs: number | null = GATE_EPOCH_MS): V2GateConfig | undefined {
+export function liveGate(live: boolean = isMailboxV2Live(), epochMs: number | null = epochNow()): V2GateConfig | undefined {
   if (!live || epochMs === null) return undefined;
   return checkConfig({ epochMs, envelopeTtlMs: RELAY_ENVELOPE_HOLD_MS });
 }

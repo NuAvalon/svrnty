@@ -11,7 +11,7 @@ import { mintHeadlessAgent } from '@/lib/identity/headless-mint';
 import type { SendNoteToPeerArgs } from '@/lib/messaging/transport';
 import type { NoteRecord } from '@/lib/messaging/types';
 import { RELAY_ENVELOPE_HOLD_MS } from '@/lib/relay/relay-hold';
-import { GATE_EPOCH_MS, liveGate, pollGate, receiptGate, sendGate } from './live-gate';
+import { GATE_EPOCH_MS, TEST_BUILD_EPOCH_MS, liveGate, pollGate, receiptGate, sendGate } from './live-gate';
 import { sendOneAgain, type SendOneReads } from './send-again-live';
 
 const DAY = 86_400_000;
@@ -24,6 +24,9 @@ test('G1 no gate while the live flag is off, and none while the epoch is not dec
   assert.equal(liveGate(false, 7 * DAY), undefined);
   assert.equal(liveGate(true, null), undefined);
   assert.equal(GATE_EPOCH_MS, null, 'the epoch is not decided: whoever sets it changes this line too');
+  assert.equal(TEST_BUILD_EPOCH_MS, 7 * DAY, 'the number of a test build only');
+  const holders = [...walk(join(REPO, 'src'), []), ...walk(join(REPO, 'app'), [])].filter((f) => /\b(?!M(?:IN|AX)_)\w*EPOCH_MS\b\s*(?::[^=\n]+)?=[^=]/.test(code(f)));
+  assert.deepEqual(holders, ['src/lib/sync/live-gate.ts'], 'one file holds an epoch length: a second one could differ (MIN_ and MAX_ are bounds, not a length)');
 });
 
 test('G2 with both: the given epoch, and a letter lives as long as the relay holds it', () => {
