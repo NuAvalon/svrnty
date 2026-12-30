@@ -84,8 +84,8 @@ export interface MeetAnswerSendResult {
   state: MeetAnswerSendState;
   /** 2xx status, an HTTP failure status, or a fixed local reason. */
   status?: number | string;
-  /** The waiting record exists after the attempt. The done screen's waiting sentence is tied to this bit. */
-  recordKept: boolean;
+  /** The waiting record exists after the attempt. The done screen's waiting sentence is tied to this bit. 'unknown' means the readback itself faulted: the app cannot tell whether the record is there. */
+  recordKept: boolean | 'unknown';
 }
 
 const failed = (status: string): MeetAnswerSendResult => ({ state: 'failed', status, recordKept: false });
@@ -124,11 +124,11 @@ async function postExact(record: MeetAnswerWaitingRecord, deps: MeetAnswerDeps):
   });
 }
 
-async function kept(owner: string, box: string, store: MeetAnswerWaitingStore): Promise<boolean> {
+async function kept(owner: string, box: string, store: MeetAnswerWaitingStore): Promise<boolean | 'unknown'> {
   try {
     return (await store.read(owner, box)) !== null;
   } catch {
-    return false;
+    return 'unknown'; // a read fault is not a fact about the record: it may still be there and go at the next unlock
   }
 }
 
@@ -270,7 +270,9 @@ const realStore: MeetAnswerWaitingStore = {
   putIfAbsent: putMeetAnswerWaitingIfAbsent,
   read: readMeetAnswerWaiting,
   remove: deleteMeetAnswerWaiting,
-  list: listMeetAnswerWaiting,
+  // The client-store list sets a damaged row aside and reports it rather than throwing, so one unreadable row no longer
+  // stops the others; the retry port needs only the rows that can be read, and a damaged row is never sent on a guess.
+  list: async (owner) => (await listMeetAnswerWaiting(owner)).rows,
 };
 
 /** The real store read: the giver must still be in the book, admitted, and not latched. Any doubt is unknown, never a send. */

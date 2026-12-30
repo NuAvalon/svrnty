@@ -86,7 +86,7 @@ export function answerWithin<T>(send: Promise<T>, ms: number = ANSWER_WAIT_MS, t
 
 export interface TimedMeetingAnswerResult {
   state: 'sent' | 'waiting' | 'expired' | 'withheld' | 'failed';
-  recordKept: boolean;
+  recordKept: boolean | 'unknown';
 }
 
 /**
