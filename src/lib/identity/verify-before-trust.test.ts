@@ -50,10 +50,18 @@ test('EVERY contact update path reaches that gate: updateContact and updateConta
 });
 
 test('addContact gates CREATING a trusted contact on a real owner-verify (fail-closed)', () => {
-  const body = bodyOf('addContactChecked'); // addContact and addContactFromProvenRestore are thin wrappers over this one body
-  assert.match(body, /verify-before-trust/, 'pt5 gate marker must be present on the create path');
+  const fn = (name: string) => bodyOf(name).split('\n}\n')[0];
+  const body = fn('judgeAdd');
   assert.match(body, /trustGrantRefused\(false, addTrusted, record/, 'must check the real owner-verify on create, through the ONE decision both sinks share');
-  assert.match(body, /throw new Error\(/, 'must throw (fail-closed) on an unverified trusted-create');
+  assert.match(body, /if \(!keepStamp\) \{\s*throw new ContactRefused\('verify-before-trust', /, 'must throw (fail-closed) on an unverified trusted-create');
+  // Every add reaches it: the single one before its first write, the owner's restore in each attempt, one by one or in a group.
+  const add = fn('addContactChecked'); // addContact and addContactFromProvenRestore are thin wrappers over this one body
+  const asked = add.indexOf('if (!keepStamp) ({ record } = await judgeAdd(ownerFingerprint, record, false, sealed));');
+  assert.ok(asked > 0 && asked < add.indexOf('casRetry('));
+  assert.match(add, /if \(keepStamp\) \{[^}]*\(\{ record, weakened \} = await restoredAs\(/);
+  assert.match(fn('restoredAs'), /return judgeAdd\(ownerFingerprint, record, true, /);
+  const group = fn('addPlainFromProvenRestore');
+  assert.ok(group.indexOf('await restoredAs(') > 0 && group.indexOf('await restoredAs(') < group.indexOf('sealedCommit('));
 });
 
 test('addKeylessContactsFromFile, the add for a whole group, has the same gate for each person, before anything is written (fail-closed)', () => {

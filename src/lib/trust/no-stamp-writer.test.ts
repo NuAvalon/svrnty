@@ -44,6 +44,15 @@ test('addContactFromProvenRestore has exactly one caller, inside the vault resto
   assert.ok(at > 0, 'the one call is the vault restore\'s contact loop');
 });
 
+test('the group add of the restore keeps stamps too: exactly one caller, the same vault restore, beside the single one', () => {
+  const store = FILES.find((f) => f.path === 'src/lib/identity/client-store.ts')!;
+  assert.deepEqual(hits(/\baddPlainFromProvenRestore\(/g), [{ path: 'src/lib/identity/client-store.ts', n: 2 }], 'its definition and its one call');
+  assert.match(store.code, /addContactFromProvenRestore\(fp, contact, backAsKnown, blockTightened\), \{ size: KEYED_GROUP, add: \(group\) => addPlainFromProvenRestore\(fp, group\) \}\);/);
+  assert.deepEqual(hits(/\bdraftOfAdd\(/g), [{ path: 'src/lib/identity/client-store.ts', n: 3 }], 'both adds ask the same questions: the definition, the single add, the group');
+  assert.deepEqual(hits(/\brestoredAs\(/g), [{ path: 'src/lib/identity/client-store.ts', n: 3 }]);
+  assert.deepEqual(hits(/\bjudgeAdd\(/g), [{ path: 'src/lib/identity/client-store.ts', n: 3 }]);
+});
+
 test('the vault restore that uses it is started from ONE place: the step that rebuilds the fingerprint from the secret keys first', () => {
   assert.deepEqual(hits(/\bimportVaultContentsReport\(/g), [
     { path: 'src/components/recovery/vaultPassphraseRestore.ts', n: 1 },

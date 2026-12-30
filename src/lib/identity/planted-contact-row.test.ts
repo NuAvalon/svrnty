@@ -171,6 +171,7 @@ test('who reads contact rows directly is a closed list: a new reader must ask wh
   const { readFileSync, readdirSync } = await import('node:fs'); const s = readFileSync('src/lib/identity/client-store.ts', 'utf8'); const heads = [...s.matchAll(/^(?:export )?(?:async )?(?:function|const) (\w+)/gm)]; const found = new Set<string>();
   for (const m of s.matchAll(/\b(?:txGetAll|txGetByIndex|txGet)(?:<[^\n]*?>)?\('contacts'/g)) found.add(heads.filter((h) => h.index! < m.index!).at(-1)![1]);
   assert.deepEqual([...found].sort(), [
+    'addPlainFromProvenRestore', // the group add of the restore: one unsealed row in the book and it takes nobody
     'addContactChecked', 'contactCasIO', 'removeContact', 'healOwnerBook', // the writes: an unused row is never sealed and never written back
     'getContact', 'getContactByFingerprint', 'getAllContacts', 'hasUnprotectedContactRows', // the readers: they ask bookWasEverSealed
     'unblockPerson', 'updateContactsWithin', // both ask rowsInUse first: an unused row is neither counted nor written

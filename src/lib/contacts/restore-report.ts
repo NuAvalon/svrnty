@@ -22,16 +22,28 @@ export interface VaultContactsReport {
   blockTightened: number;
 }
 
-/** Persist each vault contact through `add` exactly as given. One that the store refuses is counted and named; the rest still restore. */
-export async function restoreVaultContacts(contacts: unknown, add: (contact: never, backAsKnown: () => void, blockTightened: () => void) => Promise<unknown>): Promise<VaultContactsReport> {
+/** Many entries at once: `add` answers per entry, in order; null = not taken, nothing was written about them. It never throws. */
+export interface GroupAdd {
+  size: number;
+  add: (group: readonly unknown[]) => Promise<ReadonlyArray<{ backAsKnown: boolean } | null>>;
+}
+
+/**
+ * Persist each vault contact exactly as given. One that the store refuses is counted and named; the rest still restore. With `group`, the entries go in groups first, and whoever a group did not take goes
+ * through `add` before the next group starts. The report is in the order of the backup either way.
+ */
+export async function restoreVaultContacts(contacts: unknown, add: (contact: never, backAsKnown: () => void, blockTightened: () => void) => Promise<unknown>, group?: GroupAdd): Promise<VaultContactsReport> {
   const list = Array.isArray(contacts) ? contacts : [];
   const report: VaultContactsReport = { total: list.length, restored: 0, skipped: [], backAsKnown: [], blockTightened: 0 };
-  for (const contact of list) {
+  let taken: ReadonlyArray<{ backAsKnown: boolean } | null> = [];
+  for (const [i, contact] of list.entries()) {
+    if (group && i % group.size === 0) taken = await group.add(list.slice(i, i + group.size));
     const c = (contact ?? {}) as { name?: unknown; display_name?: unknown };
     try {
-      let known = false;
+      const inGroup = group ? taken[i % group.size] : null;
+      let known = inGroup?.backAsKnown === true;
       let tightened = false;
-      await add(contact as never, () => { known = true; }, () => { tightened = true; });
+      if (!inGroup) await add(contact as never, () => { known = true; }, () => { tightened = true; });
       report.restored++;
       if (tightened) report.blockTightened++;
       if (known) report.backAsKnown.push(safeContactLabel(c.name ?? c.display_name));

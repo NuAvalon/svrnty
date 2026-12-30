@@ -173,7 +173,7 @@ test('V7 stored rows only in plain exports, vault graph and manifest', async () 
   const entriesOf = client.split('async function storedEntries(')[1].split('\n}')[0];
   assert.ok(entriesOf.includes('toManifestEntry(await decryptContactIfNeeded(row))'));
   assert.doesNotMatch(entriesOf, /identityMap|openContact\(|joinIdentity/);
-  assert.equal(client.split('await storedEntries(').length - 1, 3, 'the single add, the group add and the update');
+  assert.equal(client.split('await storedEntries(').length - 1, 4, 'the single add, the two group adds and the update');
   assert.match(client, /txGetTogether\(\[\s*\{ store: 'contacts', index: 'owner', key: owner \},\s*\{ store: 'settings', key: provenIdentitiesSettingKey\(owner\)/);
   const dialog = src('../../components/export/VaultExportDialog.tsx');
   assert.match(dialog, /readVaultBook\(fingerprint\);\s*backup.contacts = contacts;/);
