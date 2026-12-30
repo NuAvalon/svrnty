@@ -286,6 +286,9 @@ export interface KnowSenderDeps {
   book(viewer: string): Promise<readonly KnowBookEntry[]>;
   /** A contact's key sets as the carrier's key list gives them, asked by this viewer's plan (the viewer's own included); throws when the list can't be read. */
   keySets(peer: string, viewer: string): Promise<CarrierKeySets | null>;
+  /** The viewer's own key for the periodic check's offset, read outside any plan through the guarded reader (unsettled answers null).
+   *  Left out: digestDue throws, so every viewer counts as missed at each round. */
+  digestKeySets?(viewer: string): Promise<CarrierKeySets | null>;
   /** Step 1 of a send (the store's sendKnowViewerRows): the counter, the row, then `decide`, in one commit. */
   sendRows(viewer: string, decide: (row: KnowViewerRow | null) => Promise<KnowViewerRow | null>): Promise<KnowViewerRow | null>;
   /** The viewer's row as stored, or null (absent or unreadable). */
@@ -437,8 +440,11 @@ export function createKnowSender(d: KnowSenderDeps): KnowSender {
       return next.done;
     },
     async digestDue(viewer, window) {
-      const own = await d.keySets(viewer, viewer);
-      if (!own || own.current === null) return false;
+      // No usable key (unsettled, its read failing, or none) THROWS: the round keeps this window and asks again, where a false would
+      // move the clock past it and lose the check for two weeks. Never the plan reader: outside a plan that one refuses.
+      if (!d.digestKeySets) throw new Error('know: no reader for the periodic check');
+      const own = await d.digestKeySets(viewer);
+      if (!own || own.current === null) throw new Error('know: no usable key for the periodic check');
       return knowDigestDue(knowDigestOffset(own.current.key, d.me, viewer), window.since, window.now);
     },
     async fieldFor(viewer) {

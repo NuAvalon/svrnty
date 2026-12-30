@@ -443,7 +443,7 @@ test('H8 static: only the app\'s own start imports carrier-host (off until Know\
 test('H12 static: the Know fill hands its filler the periodic check\'s stored time, from this owner\'s clock row', () => {
   const fill = readFileSync('src/lib/trust/know-fill.ts', 'utf8');
   const filler = fill.slice(fill.indexOf('const filler = createKnowFiller({'));
-  assert.match(filler.slice(0, filler.indexOf('\n  });') + 1), /\n    digestClock: createKnowClockPorts\(owner\),\n/);
+  assert.match(filler.slice(0, filler.indexOf('\n  });') + 1), /\n    digest: \{ clock: createKnowClockPorts\(owner\), now, session: \(\) => lockEpoch \},\n/);
 });
 
 test('H13 static: the carrier\'s store ports go through the run\'s guard, and the guard reaches the methods of an object a port holds (the due index)', () => {

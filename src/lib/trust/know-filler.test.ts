@@ -350,6 +350,7 @@ function digestWorld(people: string[] = [A, B, C]) {
   const s = {
     locked: false,
     now: 1_000_000_000,
+    session: 1,
     stored: null as number | null,
     clockFails: false,
     /** Due when the viewer is in this set; the window each was asked with is kept. */
@@ -388,14 +389,17 @@ function digestWorld(people: string[] = [A, B, C]) {
     latched: async () => false,
     forgetRow: async () => {},
     pause: async () => {},
-    now: () => s.now,
-    digestClock: {
+    digest: {
+      now: () => s.now,
+      session: () => s.session,
+      clock: {
       async read() { reads += 1; if (s.clockFails) throw new Error('the clock row is unreadable'); return s.stored; },
       async write(at) {
         if (s.writeFails > 0) { s.writeFails -= 1; throw new Error('the clock row could not be written'); }
         writes.push(at);
         s.stored = at;
       },
+    },
     },
   });
   return { s, asked, runs, writes, filler, reads: () => reads };

@@ -30,7 +30,7 @@ async function rig(clock = false) {
   const filler = createKnowFiller({
     sender: { run: sender.run, digestDue: async () => clock }, receiver: { openKnowRow: async () => 'open', forgetKnowPeer: async () => {}, askForEmptyKnowRows: async () => {} } as never,
     unlocked: () => true, viewers: async () => [B], latched: async () => false, forgetRow: async () => {}, pause: async () => {},
-    ...(clock ? { digestClock: { read: async () => t.now - 15 * DAY, write: async () => {} }, now: () => t.now } : {}),
+    ...(clock ? { digest: { clock: { read: async () => t.now - 15 * DAY, write: async () => {} }, now: () => t.now, session: () => 1 } } : {}),
   });
   await sender.run(B); // B has a table
   const fulls = () => sent.filter((o) => o.peer === B && o.kind === 'bulk').length;
