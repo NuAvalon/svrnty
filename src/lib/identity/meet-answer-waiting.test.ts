@@ -54,7 +54,7 @@ test('the waiting record is sealed under the owner, exact, idempotent, listed an
   const replacement = await putMeetAnswerWaitingIfAbsent(owner, rec({ sealed: '{"v":2,"different":true}' }));
   assert.deepEqual(replacement, first, 'the same invite reuses the first exact bytes');
   assert.deepEqual(await readMeetAnswerWaiting(owner, box), first);
-  assert.deepEqual(await listMeetAnswerWaiting(owner), [first]);
+  assert.deepEqual(await listMeetAnswerWaiting(owner), { rows: [first], damaged: [] });
 
   const raw = await rawRow(`meet_answer:${owner}:${box}`) as { value?: { iv?: string; ciphertext?: string; enc_version?: number } };
   assert.equal(typeof raw?.value?.iv, 'string');
@@ -79,7 +79,7 @@ test('giver deletion is selective: Block/Remove cleanup takes that giver only', 
   assert.equal(await readMeetAnswerWaiting(owner, box), null);
   assert.ok(await readMeetAnswerWaiting(owner, otherBox));
   await deleteMeetAnswerWaitingForGiver(owner, otherGiver);
-  assert.deepEqual(await listMeetAnswerWaiting(owner), []);
+  assert.deepEqual(await listMeetAnswerWaiting(owner), { rows: [], damaged: [] });
 });
 
 test('malformed waiting records are never written', async () => {
@@ -95,7 +95,7 @@ test('malformed waiting records are never written', async () => {
     { ...rec(), extra: true } as MeetAnswerWaitingRecord,
   ];
   for (const row of bad) await assert.rejects(putMeetAnswerWaitingIfAbsent(owner, row), /nothing was written/);
-  assert.deepEqual(await listMeetAnswerWaiting(owner), []);
+  assert.deepEqual(await listMeetAnswerWaiting(owner), { rows: [], damaged: [] });
 });
 
 test('the collection is not part of export or backup assembly', () => {

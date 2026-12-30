@@ -1871,21 +1871,47 @@ export async function putMeetAnswerWaitingIfAbsent(ownerFingerprint: string, rec
   return stored;
 }
 
-/** Every waiting answer of this owner. Any unreadable row throws, so one corrupt record cannot make another record send on a guess. */
-export async function listMeetAnswerWaiting(ownerFingerprint: string): Promise<MeetAnswerWaitingRecord[]> {
+/** The waiting answers of this owner, split into the rows that read and the rows set aside. */
+export interface MeetAnswerWaitingList {
+  rows: MeetAnswerWaitingRecord[];
+  /** Mailboxes whose rows would not read: set aside — never sent on a guess, and never deleted by this read. */
+  damaged: string[];
+}
+
+/**
+ * Every waiting answer of this owner that can be read, with each unreadable row set aside and reported by mailbox instead of
+ * stopping the rest. A damaged row is never sent on a guess and never deleted by this read. A LOCKED session is not a damaged
+ * row: if the session is locked when the read starts or becomes locked at any point inside it, the whole list still throws
+ * and nothing is set aside.
+ */
+export async function listMeetAnswerWaiting(ownerFingerprint: string): Promise<MeetAnswerWaitingList> {
   if (!_sessionKey) throw new Error('Session locked');
   const prefix = meetAnswerSettingPrefix(ownerFingerprint);
   const rows = await txGetAll<{ key?: unknown; value?: { iv: string; ciphertext: string; enc_version?: number } }>('settings');
   const out: MeetAnswerWaitingRecord[] = [];
+  const damaged: string[] = [];
   for (const row of rows) {
     if (typeof row.key !== 'string' || !row.key.startsWith(prefix)) continue;
     const box = row.key.slice(prefix.length);
-    if (!row.value || !MAILBOX_V2.test(box)) throw new Error('a meeting-answer waiting record is unreadable');
-    const rec = parseMeetAnswerWaitingRecord(await decryptContactRecord<unknown>(_sessionKey, meetAnswerRecordId(box), ownerFingerprint, row.value));
-    if (!rec || rec.box !== box) throw new Error('a meeting-answer waiting record is unreadable');
-    out.push(rec);
+    if (!row.value || !MAILBOX_V2.test(box)) {
+      if (!_sessionKey) throw new Error('Session locked');
+      damaged.push(box);
+      continue;
+    }
+    try {
+      const rec = parseMeetAnswerWaitingRecord(await decryptContactRecord<unknown>(_sessionKey, meetAnswerRecordId(box), ownerFingerprint, row.value));
+      if (!rec || rec.box !== box) {
+        if (!_sessionKey) throw new Error('Session locked');
+        damaged.push(box);
+        continue;
+      }
+      out.push(rec);
+    } catch {
+      if (!_sessionKey) throw new Error('Session locked');
+      damaged.push(box);
+    }
   }
-  return out;
+  return { rows: out, damaged };
 }
 
 /** Delete the waiting record after a 2xx, after expiry, or when the giver is blocked/removed. */
@@ -1894,12 +1920,27 @@ export async function deleteMeetAnswerWaiting(ownerFingerprint: string, box: str
   await txDelete('settings', meetAnswerSettingKey(ownerFingerprint, box), { snap: sealSnapshot() });
 }
 
-/** Best-effort deletion used by Block/Remove: try every waiting answer for this giver. A store fault is reported to the caller, never swallowed here. */
-export async function deleteMeetAnswerWaitingForGiver(ownerFingerprint: string, giverFingerprint: string): Promise<void> {
-  const rows = await listMeetAnswerWaiting(ownerFingerprint);
-  for (const row of rows) {
-    if (row.giver === giverFingerprint) await deleteMeetAnswerWaiting(ownerFingerprint, row.box);
+/** What a Block/Remove cleanup of one giver's waiting answers did, and what it could not read. */
+export interface MeetAnswerGiverCleanup {
+  /** Readable waiting answers of this giver that were deleted. */
+  deleted: number;
+  /** Mailboxes set aside because their rows would not read: never deleted unreadable, reported so the caller knows the row it couldn't read. */
+  unreadable: string[];
+}
+
+/**
+ * Deletion used by Block/Remove: every READABLE waiting answer of this giver is deleted even when other rows are damaged,
+ * and the rows that could not be read are reported. A locked session still throws before anything is deleted.
+ */
+export async function deleteMeetAnswerWaitingForGiver(ownerFingerprint: string, giverFingerprint: string): Promise<MeetAnswerGiverCleanup> {
+  const list = await listMeetAnswerWaiting(ownerFingerprint);
+  let deleted = 0;
+  for (const row of list.rows) {
+    if (row.giver !== giverFingerprint) continue;
+    await deleteMeetAnswerWaiting(ownerFingerprint, row.box);
+    deleted += 1;
   }
+  return { deleted, unreadable: list.damaged };
 }
 
 // An install belongs to the owner on THIS device only. Keep it off the
