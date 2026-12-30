@@ -226,3 +226,37 @@ test('H3 added by hand and already shown, phones not linked: it stays on and can
   await expect(theSwitch(page)).toHaveAttribute('aria-checked', 'false');
   await expect(page.getByTestId('visibility-hand-locked')).toHaveText(HAND_LOCKED_ADA);
 });
+
+const knowRun = (page: Page, says: { unclear?: string[]; linkAgain?: string[] } | null) =>
+  page.evaluate((x) => (window as unknown as W).__vis.knowRun(x), says);
+const notices = (page: Page) => page.getByTestId('know-card-notice');
+const COUNTS_PRIVATE = 'Your choice for "Ada" can\'t be read, so "Ada" counts as private.';
+
+test('K1 the choice can\'t be read: the card says that the person counts as private only while a run says so, and stops when the choice can be read again', async ({ page }) => {
+  await put(page, ADA, 'Ada');
+  await set(page, { failReads: true });
+  await show(page, ADA, 'Ada');
+  await expect(theSwitch(page)).toBeDisabled();
+  await expect(notices(page)).toHaveCount(0);
+  await knowRun(page, { unclear: [ADA] }); // the run starts after the card was opened
+  await expect(notices(page)).toHaveText([COUNTS_PRIVATE]);
+  await set(page, { failReads: false });
+  await otherTab(page);
+  await expect(theSwitch(page)).toBeChecked();
+  await expect(notices(page)).toHaveCount(0);
+});
+
+test('K2 lines that only linking again brings back: said on that person\'s card, not on the next one\'s, and gone with the run', async ({ page }) => {
+  await put(page, ADA, 'Ada');
+  await put(page, BOB, 'Bob');
+  await knowRun(page, { linkAgain: [ADA] });
+  await show(page, ADA, 'Ada');
+  await expect(notices(page)).toHaveText(['Lines with "Ada" have stopped and won\'t come back by themselves.']);
+  await show(page, BOB, 'Bob');
+  await expect(theSwitch(page)).toHaveAccessibleName('Show "Bob" as someone I know');
+  await expect(notices(page)).toHaveCount(0);
+  await show(page, ADA, 'Ada');
+  await expect(notices(page)).toHaveCount(1);
+  await knowRun(page, null); // locked, or the run ended
+  await expect(notices(page)).toHaveCount(0);
+});

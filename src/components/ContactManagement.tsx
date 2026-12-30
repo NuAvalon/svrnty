@@ -30,6 +30,7 @@ import { BOOK_SORTS, sortBookContacts, type BookSort } from '@/components/contac
 import { ContactActionCard } from '@/components/contacts/ContactActionCard';
 import { bulkResultLines, deleteReach, runBulkAct, standsInBook, staySelected, type ActOutcome, type BulkAct } from '@/components/contacts/bulk-act';
 import { ContactVisibilityControl } from '@/components/contacts/ContactVisibilityControl';
+import { KnowStatusNotice } from '@/components/trust/KnowRunNotices';
 import { VivreCaution } from '@/components/VivreBurn';
 import { contactHasDistress } from '@/lib/trust/distress';
 import { InviteToSvrntyDialog } from '@/components/contacts/InviteToSvrntyDialog';
@@ -1323,6 +1324,7 @@ export function ContactManagement({ identity, onContactsChange, onOpenChat, onSe
           {UNPROTECTED_CONTACT_ROWS_LINE}
         </p>
       )}
+      <KnowStatusNotice />
       <div style={{ borderBottom: `1px solid ${E.border}`, padding: '20px 20px 16px' }}>
         <div className="flex flex-col sm:flex-row sm:justify-between sm:items-start gap-4">
           <div>

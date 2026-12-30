@@ -18,6 +18,7 @@ import { createUpdateCarrier, type CarrierTransport, type UpdateCarrier } from '
 import { createCarrierKeyPorts, createCarrierStorePorts, isOwnerVerifiedBySession } from '../identity/client-store';
 import { subscribeSessionLock, subscribeSessionUnlock } from '../identity/session-lock-listeners';
 import { createKnowFill, type KnowFill } from './know-fill';
+import { createRunReports, type KnowReport, type RunReports } from './carrier-reports';
 import { KNOW_FEATURE, KNOW_FULL_FEATURE } from './know-wiring';
 
 type HostKnow = Pick<KnowFill, 'filler' | 'drop' | 'book'>;
@@ -34,7 +35,7 @@ export interface CarrierHostDeps {
   schedule(fn: () => void, ms: number): () => void;
   /** Tests only; the app leaves these out. */
   verified?(owner: string): boolean;
-  make?(owner: string, transport: CarrierTransport, guard: CarrierGuard): { carrier: UpdateCarrier; know: HostKnow };
+  make?(owner: string, transport: CarrierTransport, guard: CarrierGuard, reports: RunReports): { carrier: UpdateCarrier; know: HostKnow };
   sessions?: { onUnlock(tell: (owner: string | null) => void): () => void; onLock(tell: () => void): () => void };
 }
 
@@ -42,11 +43,19 @@ export interface CarrierHost {
   runtime: CarrierRuntime;
   /** The carrier and Know fill of the run this tab holds, once its start finished; else null. Never kept across a lock or a switch. */
   current(): { owner: string; carrier: UpdateCarrier; know: HostKnow } | null;
+  /** What the owner should be told about this tab's run (carrier-reports.ts); null without one. */
+  report(): KnowReport | null;
+  /** Does only linking again help with this person? Read from the carrier's standing flag, so a new run knows it too. Null = nobody can say: no run here, a read that failed, or a run that ended while it was asked. A yes is asked again about once a minute until it ends, and the end is told. */
+  linkAgain(peer: string): Promise<boolean | null>;
+  /** Called when report() has another answer, the end of a run included. Returns the way to stop. */
+  onReport(told: () => void): () => void;
+  /** Something failed that may have been the book: it is read after the next look. */
+  doubtBook(): void;
   /** Stops listening to the session and ends the run. */
   dispose(): void;
 }
 
-type Run = { owner: string; carrier: UpdateCarrier; know: HostKnow; flag: { dead: boolean }; ready: boolean };
+type Run = { owner: string; carrier: UpdateCarrier; know: HostKnow; flag: { dead: boolean }; ready: boolean; reports: RunReports };
 
 // Every method of `raw`, and of any object it holds (the store's due index), throws once the run is dead, before it does anything.
 function guarded<T extends object>(raw: T, run: { dead: boolean }): T {
@@ -65,12 +74,12 @@ function guarded<T extends object>(raw: T, run: { dead: boolean }): T {
   });
 }
 
-function makeParts(owner: string, transport: CarrierTransport, guard: CarrierGuard, gOf: (peer: string) => Promise<number>, now: () => number) {
+function makeParts(owner: string, transport: CarrierTransport, guard: CarrierGuard, gOf: (peer: string) => Promise<number>, now: () => number, reports: RunReports) {
   const raw = createCarrierStorePorts(owner);
   const stores = { store: guard(raw.store), device: guard(raw.device), repairs: guard(raw.repairs) };
   const carrier = guard(createUpdateCarrier({
     me: owner,
-    keys: createCarrierKeys(createCarrierKeyPorts(owner)),
+    keys: createCarrierKeys(createCarrierKeyPorts(owner)), // the plain list, which throws when it can't tell; never the fill's guarded one (no-keys-answer.test.ts)
     transport,
     store: stores.store,
     device: stores.device,
@@ -79,13 +88,19 @@ function makeParts(owner: string, transport: CarrierTransport, guard: CarrierGua
     now,
     features: [KNOW_FEATURE, KNOW_FULL_FEATURE],
   }));
-  return { carrier, know: createKnowFill(owner, carrier, { now }) };
+  // Each of the carrier's reports has a listener here: one without any stays owed, and its row is written again at every look.
+  carrier.onRelinkNeeded(async () => { reports.onLinkAgain(); });
+  carrier.onResetHeld(async (why) => { reports.onStuck(why); });
+  carrier.onPeerRestored(async () => { /* nothing to tell: a phone that restored asks for its table by itself */ });
+  return { carrier, know: createKnowFill(owner, carrier, { now, onCut: reports.onCut, onUnreadable: reports.onUnreadable }) };
 }
 
 export function createCarrierHost(d: CarrierHostDeps): CarrierHost {
   const verified = d.verified ?? isOwnerVerifiedBySession;
   let run: Run | null = null;
   let wanted: string | null = null;
+  const listeners = new Set<() => void>();
+  const changed = (): void => { for (const told of [...listeners]) { try { told(); } catch { /* the listener's own fault */ } } };
 
   function end(): void {
     const r = run;
@@ -93,6 +108,7 @@ export function createCarrierHost(d: CarrierHostDeps): CarrierHost {
     if (!r) return;
     r.flag.dead = true;
     try { r.know.drop(); } catch { /* dropping must never block a lock */ }
+    changed();
   }
 
   const runtime = createCarrierRuntime({
@@ -103,8 +119,9 @@ export function createCarrierHost(d: CarrierHostDeps): CarrierHost {
       if (!transport) throw new Error('no transport');
       const flag = { dead: false };
       const guard: CarrierGuard = (x) => guarded(x, flag);
-      const parts = (d.make ?? ((o, t, g) => makeParts(o, t, g, d.gOf(o), d.now)))(owner, transport, guard);
-      const r: Run = { owner, carrier: guard(parts.carrier), know: parts.know, flag, ready: false };
+      const reports = createRunReports(() => { if (!flag.dead) changed(); });
+      const parts = (d.make ?? ((o, t, g, n) => makeParts(o, t, g, d.gOf(o), d.now, n)))(owner, transport, guard, reports);
+      const r: Run = { owner, carrier: guard(parts.carrier), know: parts.know, flag, ready: false, reports };
       run = r;
       return {
         async tick(now) {
@@ -112,6 +129,12 @@ export function createCarrierHost(d: CarrierHostDeps): CarrierHost {
           let failed: unknown = null;
           try { await r.carrier.tick(now); } catch (e) { failed = e; }
           if (!flag.dead) { try { await r.know.filler.look(); } catch { /* dropped: the next look runs on time */ } }
+          if (!flag.dead) {
+            await reports.check({
+              book: async () => r.know.book(), noAnswers: async (at) => r.carrier.relayHealthNotice(at),
+              waiting: () => r.know.filler.marked().length > 0, relink: async (peer) => r.carrier.relinkReading(peer),
+            }, now);
+          }
           if (failed) throw failed;
         },
         async repair(peers, now) {
@@ -128,7 +151,14 @@ export function createCarrierHost(d: CarrierHostDeps): CarrierHost {
     async knownPeers(owner) {
       const r = run;
       if (!r || r.owner !== owner) return [];
-      return (await r.know.book()).map((e) => e.peer);
+      try {
+        const book = await r.know.book();
+        r.reports.onBook(true);
+        return book.map((e) => e.peer);
+      } catch (e) {
+        r.reports.onBook(false);
+        throw e;
+      }
     },
     locks: d.locks,
     now: d.now,
@@ -164,6 +194,19 @@ export function createCarrierHost(d: CarrierHostDeps): CarrierHost {
       if (!r || r.flag.dead || !r.ready || runtime.running() !== r.owner) return null;
       return { owner: r.owner, carrier: r.carrier, know: r.know };
     },
+    report() { return run && !run.flag.dead ? run.reports.read() : null; },
+    async linkAgain(peer) {
+      const r = run;
+      if (!r || r.flag.dead || !r.ready) return null;
+      try {
+        const yes = await r.carrier.relinkReading(peer);
+        if (r.flag.dead) return null;
+        r.reports.onLinkSaid(peer, yes);
+        return yes;
+      } catch { return null; }
+    },
+    onReport(told) { listeners.add(told); return () => { listeners.delete(told); }; },
+    doubtBook() { run?.reports.doubtBook(); },
     dispose() {
       offUnlock();
       offLock();

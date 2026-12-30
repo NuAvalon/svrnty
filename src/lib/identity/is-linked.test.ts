@@ -406,6 +406,7 @@ test('L17 REAL SEALED STORE, DAMAGED HELD ROW: intact owed row is not linked; on
     setLinkedCarrierStoresHolder({ state: 'expected', owner: o, stores: side, heldRowIds: carrier.heldRowIds });
 
     assert.equal(await carrier.linkState(P), 'relink', 'control: the carrier reads the owed row');
+    assert.equal(await carrier.relinkReading(P), true, 'control: a real yes');
     assert.equal(await linkedOrThrow(o, P), false, 'control: the intact owed row is not linked');
     assert.equal(await isLinked(o, P), false);
     assert.deepEqual(await side.store.rowsOf!(P), [row], 'control: the intact row is listed');
@@ -413,6 +414,7 @@ test('L17 REAL SEALED STORE, DAMAGED HELD ROW: intact owed row is not linked; on
     tamperSealedBytes(side, await sealedRowStorageKey(side, P));
     assert.deepEqual(await side.store.rowsOf!(P), [], 'the open-only listing drops the damaged row');
     assert.equal(await carrier.linkState(P), 'relink', 'the carrier still fails closed');
+    await assert.rejects(carrier.relinkReading(P), 'the reading for a sentence throws, it is no yes');
     await assert.rejects(linkedOrThrow(o, P), 'the damaged row is never read as absent');
     assert.equal(await isLinked(o, P), false);
   } finally {

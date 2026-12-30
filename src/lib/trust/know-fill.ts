@@ -76,7 +76,7 @@ const STRICTER = { visible: 0, hidden: 1, unreadable: 2 } as const;
 export type KnowFillCarrier = Pick<UpdateCarrier, 'onDeliver' | 'onRowReset' | 'send' | 'onPhoneAcked'>;
 
 export interface KnowFillOptions {
-  /** Contacts left out of a viewer's table because it is full (the latest report, never a tally). */
+  /** Contacts left out of a viewer's table because it is full (the latest report, never a tally; an empty list = over). */
   onCut?(viewer: string, cut: readonly string[]): void;
   /** Contacts whose own setting could not be understood at a plan and so count as hidden. */
   onUnreadable?(viewer: string, contacts: readonly string[]): void;
@@ -305,7 +305,11 @@ export function createKnowFill(owner: string, carrier: KnowFillCarrier, opts: Kn
     return !person || person.blocked || (await isPeerLatchedAnySource(owner, peer));
   };
 
-  const forgetRow = (viewer: string) => createKnowViewerPorts(owner).forget(viewer);
+  const forgetRow = async (viewer: string): Promise<void> => {
+    await createKnowViewerPorts(owner).forget(viewer);
+    opts.onCut?.(viewer, []); // no table, so nothing is left out of it
+    opts.onUnreadable?.(viewer, []);
+  };
   const field = () => new Uint8Array(KNOW_LETTER_FIELD_BYTES);
 
   // The wiring is built before the filler; a run it started that threw is handed to the filler once that exists.

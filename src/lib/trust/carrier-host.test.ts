@@ -9,6 +9,7 @@ import { readFileSync, readdirSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { carrierLockName, type CarrierLocks } from '../carrier/carrier-runtime';
 import { createCarrierHost, type CarrierHostDeps } from './carrier-host';
+import { REPORT_RECHECK_MS, type RunReports } from './carrier-reports';
 import type { CarrierTransport, UpdateCarrier } from '../carrier/update-carrier';
 
 const A = 'a1'.repeat(32);
@@ -96,12 +97,16 @@ function tab(lm: ReturnType<typeof lockManager>, c: ReturnType<typeof clock>, s:
   makeFails?: boolean;
   look?: () => Promise<void>;
   tick?: () => Promise<void>;
+  relink?: (peer: string) => Promise<boolean>;
 } = {}) {
   const log: string[] = [];
   const writes: string[] = [];
   const built: string[] = [];
   const drops: string[] = [];
   let hold: Promise<void> | null = null;
+  let bookFails = false;
+  let waiting: string[] = [];
+  let reports: RunReports | null = null;
   const deps: CarrierHostDeps = {
     transportFor: o.transportFor ?? (() => TRANSPORT),
     gOf: () => async () => 0,
@@ -110,8 +115,9 @@ function tab(lm: ReturnType<typeof lockManager>, c: ReturnType<typeof clock>, s:
     schedule: c.schedule,
     verified: o.verified ?? (() => true),
     sessions: s.deps,
-    make(owner, transport, guard) {
+    make(owner, transport, guard, told) {
       built.push(owner);
+      reports = told;
       if (o.makeFails) throw new Error('build failed');
       assert.equal(transport, TRANSPORT);
       const raw = {
@@ -119,6 +125,8 @@ function tab(lm: ReturnType<typeof lockManager>, c: ReturnType<typeof clock>, s:
         repair: async (peers: string[]) => { log.push(`repair:${owner}:${peers.length}`); return 'none' as const; },
         receive: async (peer: string) => { writes.push(`receive:${owner}:${peer}`); return 'applied'; },
         send: async () => { writes.push(`send:${owner}`); },
+        relinkReading: o.relink ?? (async () => false),
+        relayHealthNotice: async () => false,
       } as unknown as UpdateCarrier;
       const carrier = guard(raw);
       return {
@@ -127,15 +135,16 @@ function tab(lm: ReturnType<typeof lockManager>, c: ReturnType<typeof clock>, s:
           filler: {
             look: o.look ?? (async () => { log.push(`look:${owner}`); }),
             repair: async () => { log.push(`kRepair:${owner}`); },
+            marked: () => waiting,
           },
           drop: () => { drops.push(owner); },
-          book: async () => { if (hold) await hold; return PEERS.map((peer) => ({ peer })); },
+          book: async () => { if (hold) await hold; if (bookFails) throw new Error('a damaged list'); return PEERS.map((peer) => ({ peer })); },
         },
       } as never;
     },
   };
   const host = createCarrierHost(deps);
-  return { host, log, writes, built, drops, holdBook(p: Promise<void>) { hold = p; } };
+  return { host, log, writes, built, drops, holdBook(p: Promise<void>) { hold = p; }, breakBook(on: boolean) { bookFails = on; }, wait(who: string[]) { waiting = who; }, reports: () => reports! };
 }
 
 test('H1 no verified unlock: nothing is built and no lock is held', async () => {
@@ -317,6 +326,107 @@ test('H11 dispose stops the run and leaves no session listener behind', async ()
   assert.equal(s.count(), 0);
   assert.equal(t.host.current(), null);
   assert.equal(lm.held(carrierLockName(A)), false);
+});
+
+test('H14 a contact list that can\'t be read is told, ends when it reads again, and the end of the run is told too', async () => {
+  const lm = lockManager(), c = clock(), s = sessions();
+  const t = tab(lm, c, s);
+  const heard: (boolean | null)[] = [];
+  const stop = t.host.onReport(() => { heard.push(t.host.report()?.bookUnreadable ?? null); });
+  t.host.onReport(() => { throw new Error('a screen that fails'); });
+  assert.equal(t.host.report(), null, 'no run yet');
+  t.breakBook(true);
+  s.unlock(A);
+  await c.advance(1);
+  assert.deepEqual(heard, [true], 'told at the start, from the read the start makes anyway');
+  await c.advance(REPORT_RECHECK_MS / 2);
+  assert.deepEqual(heard, [true]);
+  t.breakBook(false);
+  await c.advance(REPORT_RECHECK_MS + 10_000);
+  assert.deepEqual(heard, [true, false]);
+  t.breakBook(true);
+  t.host.doubtBook();
+  await c.advance(6_000);
+  assert.deepEqual(heard, [true, false, true], 'a doubt is looked at after the next look');
+  s.lock();
+  assert.deepEqual([heard, t.host.report()], [[true, false, true, null], null]);
+  const old = t.reports();
+  old.onStuck('many');
+  assert.equal(heard.length, 4, 'a run that ended tells nothing');
+  stop();
+  s.unlock(A);
+  await c.advance(1);
+  assert.equal(heard.length, 4, 'stopped');
+});
+
+test('H14b a table that waits to be sent: a contact list that can\'t be read is told within a minute, though nothing the owner did failed', async () => {
+  const lm = lockManager(), c = clock(), s = sessions();
+  const t = tab(lm, c, s);
+  s.unlock(A);
+  await c.advance(REPORT_RECHECK_MS);
+  t.breakBook(true);
+  await c.advance(2 * REPORT_RECHECK_MS);
+  assert.equal(t.host.report()?.bookUnreadable, false, 'control: nobody waits, so nobody asked');
+  t.wait(['b']);
+  await c.advance(REPORT_RECHECK_MS + 6_000);
+  assert.equal(t.host.report()?.bookUnreadable, true);
+});
+
+test('H15 link again: asked of the carrier for one person, so a new run knows it too; null without a run', async () => {
+  const lm = lockManager(), c = clock(), s = sessions();
+  const t = tab(lm, c, s, { relink: async (peer) => peer === PEERS[0] });
+  let told = 0;
+  t.host.onReport(() => { told++; });
+  assert.equal(await t.host.linkAgain(PEERS[0]), null);
+  for (let run = 0; run < 2; run++) {
+    s.unlock(A);
+    await c.advance(1);
+    assert.deepEqual([await t.host.linkAgain(PEERS[0]), await t.host.linkAgain(PEERS[1])], [true, false], `run ${run}`);
+    const before = told;
+    t.reports().onLinkAgain();
+    assert.equal(told, before + 1);
+    s.lock();
+    assert.equal(await t.host.linkAgain(PEERS[0]), null);
+    await c.advance(1);
+  }
+});
+
+test('H16 link again needs a real yes: a flag that can\'t be read, or a lock while the question is open, is no answer', async () => {
+  const lm = lockManager(), c = clock(), s = sessions();
+  let answer: () => Promise<boolean> = async () => true;
+  const t = tab(lm, c, s, { relink: () => answer() });
+  s.unlock(A);
+  await c.advance(1);
+  assert.equal(await t.host.linkAgain(PEERS[0]), true, 'control: a real flag');
+  answer = async () => { throw new Error('a damaged row'); };
+  assert.equal(await t.host.linkAgain(PEERS[0]), null);
+  let say: (yes: boolean) => void = () => {};
+  answer = () => new Promise<boolean>((resolve) => { say = resolve; });
+  const open = t.host.linkAgain(PEERS[0]);
+  s.lock();
+  say(true);
+  assert.equal(await open, null);
+});
+
+test('H17 the end of "link again" is told within about a minute, though the carrier says nothing; afterwards nobody is asked', async () => {
+  const lm = lockManager(), c = clock(), s = sessions();
+  let flag = true;
+  let asked = 0;
+  const t = tab(lm, c, s, { relink: async () => { asked++; return flag; } });
+  s.unlock(A);
+  await c.advance(1);
+  const card: (boolean | null)[] = [];
+  const ask = async () => { card.push(await t.host.linkAgain(PEERS[0])); };
+  t.host.onReport(() => { void ask(); }); // as the card does
+  await ask();
+  await c.advance(2 * REPORT_RECHECK_MS);
+  assert.deepEqual(card, [true], 'control: while it stands nothing is told');
+  flag = false;
+  await c.advance(REPORT_RECHECK_MS + 6_000);
+  assert.deepEqual(card, [true, false]);
+  asked = 0;
+  await c.advance(5 * REPORT_RECHECK_MS);
+  assert.equal(asked, 0);
 });
 
 test('H8 static: only the app\'s own start imports carrier-host (off until Know\'s switch)', () => {

@@ -2,12 +2,14 @@
 // The visibility switch for somebody who already is a contact: it reads what is stored, saves on the tap, and then shows what is stored again.
 //   - It shows nothing until a read has resolved, and only ever the STORED value, never the tapped one.
 //   - When the stored value can't be read the switch is off and unchangeable, with no sentence about what is set: unknown is not "private".
+//     Only while Know runs, and only when its run says that it counts this person as private, the card says that (KnowCardNotices).
 //   - "Couldn't save" appears only when nothing was saved.
 import { useEffect, useRef, useState } from 'react';
 import { emitContactChange, subscribeContactChanges } from '@/lib/contacts/contact-events';
 import type { Visibility } from '@/lib/contacts/contact-visibility';
 import { setContactVisibility, storedContactVisibility, storedHandLock, storedUnanswered } from '@/lib/contacts/set-contact-visibility';
 import { isKnowLinesLive } from '@/lib/trust/know-lines-live';
+import { KnowCardNotices } from '@/components/trust/KnowRunNotices';
 import { VisibilitySwitch } from './VisibilitySwitch';
 import { SAVABLE_CONTACT_ID } from '@/lib/contacts/is-svrn-contact';
 import { assertBookOpens, UnreadableContactRows } from '@/lib/identity/client-store';
@@ -103,6 +105,7 @@ function OnePerson({ ownerFp, contactFp, name }: ContactVisibilityControlProps) 
         onToggle={(next) => void onToggle(next)}
       />
       {refused && <p role="status" data-testid="visibility-refused-unreadable" style={{ margin: '6px 0 0', fontSize: 13 }}>{UNREADABLE_REFUSAL_LINE}</p>}
+      <KnowCardNotices contactFp={contactFp} name={name} choiceUnreadable={vis.read === 'error'} />
     </>
   );
 }

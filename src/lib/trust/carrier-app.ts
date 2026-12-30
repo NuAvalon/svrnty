@@ -28,7 +28,9 @@ import { CARRIER_PACE } from '@/lib/relay/carrier-pace';
 import type { CarrierPollPort } from '@/lib/sync/live-book-poll';
 import { liveGate, pollGate } from '@/lib/sync/live-gate';
 import { createCarrierHost, type CarrierHost } from './carrier-host';
+import type { KnowReport } from './carrier-reports';
 import type { KnowFillerEvent } from './know-filler';
+import { setKnowReportSource } from './know-report-view';
 
 const RELAY_BASE = '/api/relay';
 
@@ -57,6 +59,12 @@ export interface CarrierInApp {
   running(): string | null;
   /** Something changed that the Know tables may show. Call it after the write. Returns at once and never throws. */
   nudge(event: KnowFillerEvent): void;
+  /** What the owner should be told (carrier-reports.ts); null while no run is in this tab. A screen in another tab has nothing to say: the tab with the run says it. */
+  report(): KnowReport | null;
+  /** Does only linking again help with this person? For their card, asked when it opens and at every onReport. Null = nobody can say (no run in this tab, or a read that failed). */
+  linkAgain(peer: string): Promise<boolean | null>;
+  /** Called when report() or somebody's linkAgain() has another answer. Returns the way to stop. */
+  onReport(told: () => void): () => void;
 }
 
 /** One sending window for the page: the host builds a transport at every unlock, and the relay counts them together. */
@@ -125,7 +133,7 @@ function walkAgain(made: CarrierHost): void {
       return;
     }
     walking = true;
-    try { await run.know.filler.repair(); } catch { count('walk-dropped'); }
+    try { await run.know.filler.repair(); } catch { count('walk-dropped'); made.doubtBook(); }
     walking = false;
     if (again) { again = false; void go(); }
   };
@@ -135,7 +143,7 @@ function walkAgain(made: CarrierHost): void {
 function nudgeIn(made: CarrierHost, event: KnowFillerEvent): void {
   try {
     const run = made.current();
-    if (run) { void run.know.filler.nudge(event).catch(() => { count('nudge-dropped'); }); return; }
+    if (run) { void run.know.filler.nudge(event).catch(() => { count('nudge-dropped'); made.doubtBook(); }); return; }
     if (!isSessionUnlocked()) return;
     bell?.postMessage(null);
     goAgain();
@@ -163,7 +171,8 @@ export function startCarrierInApp(locks: () => CarrierLocks | null = navigatorCa
     (bell as BroadcastChannel & { unref?: () => void }).unref?.();
     bell.onmessage = () => goAgain(); // never read: any message means the same
   }
-  shown = Object.freeze({ ring: () => made.runtime.ring(), running: () => made.runtime.running(), nudge: (event: KnowFillerEvent) => nudgeIn(made, event) });
+  shown = Object.freeze({ ring: () => made.runtime.ring(), running: () => made.runtime.running(), nudge: (event: KnowFillerEvent) => nudgeIn(made, event), report: () => made.report(), linkAgain: (peer: string) => made.linkAgain(peer), onReport: (told: () => void) => made.onReport(told) });
+  setKnowReportSource(shown);
   return shown;
 }
 
@@ -184,6 +193,7 @@ export function _endCarrierForTests(): void {
   goAgain = () => {};
   host = null;
   shown = null;
+  setKnowReportSource(null);
   counts.clear();
   sendingWindow = newSendingWindow();
 }

@@ -598,6 +598,8 @@ export interface UpdateCarrier {
   heldRowIds(peer: string): Promise<string[]>;
   /** 'relink' (only a new pass exchange repairs it) / 'reconnecting' (restored, the current set not proved since) / 'ok'. A read that fails is never 'ok'. */
   linkState(peer: string): Promise<LinkState>;
+  /** Does only a new pass exchange repair this pair? The same reading as linkState's 'relink', but a read that fails THROWS: for a sentence that needs a real yes. */
+  relinkReading(peer: string): Promise<boolean>;
   /** Called after a contact's row was reset: this phone's features resend their current state to that contact (an unacked block still arrives). */
   onRowReset(handler: (peer: string) => Promise<void>): void;
   /**
@@ -2585,10 +2587,12 @@ export function createUpdateCarrier(deps: CarrierDeps): UpdateCarrier {
     await deps.store.setRelink(peer, null); // an ended contact leaves no relink flag behind (a later re-add starts clean)
   }
 
+  // A restore taken on a leaving set whose flag the row's next tick has not written yet is read inside the same one reading.
+  const relinkReadingOf = (peer: string): Promise<boolean> => carrierRelinkReading(peer, deps.store, async (p) => (await heldRows(p)).map((r) => r.id), getRow);
+
   async function linkStateOf(peer: string): Promise<LinkState> {
     try {
-      // A restore taken on a leaving set whose flag the row's next tick has not written yet is read inside the same one reading.
-      if (await carrierRelinkReading(peer, deps.store, async (p) => (await heldRows(p)).map((r) => r.id), getRow)) return 'relink';
+      if (await relinkReadingOf(peer)) return 'relink';
     } catch {
       return 'relink'; // can't tell: never "linked"
     }
@@ -2785,6 +2789,7 @@ export function createUpdateCarrier(deps: CarrierDeps): UpdateCarrier {
     },
 
     linkState: linkStateOf,
+    relinkReading: relinkReadingOf,
 
     heldRowIds: heldRowIdsOf,
 
