@@ -33,6 +33,7 @@ import { knowLayerSource, linesWaitForMyChoice, witnessedPeerChords, type KnowPa
 import { isKnowLinesLive } from '@/lib/trust/know-lines-live';
 import { MAP_LINES_WAIT } from '@/components/contacts/visibility-switch-copy';
 import { graphKey, latticeChords, relaxGraphNodes, tagMembership } from '@/lib/trust/graph-forces';
+import { fadeDelay } from '@/lib/trust/map-fade';
 import { gateEdgeTransitiveSets, type HeldAffirmatives } from '@/lib/trust/held-affirmatives';
 import { isPiece2MutualBlockLive } from '@/lib/claim-gates';
 import { GalaxyGateMembrane, GATE_RESERVE_PX } from '@/components/GalaxyGateMembrane';
@@ -54,6 +55,7 @@ import '@/lib/trust/layout-memory-lock'; // forget the session layout on lock an
 import { selectLabels, shortDisplayName, type LabelCandidate } from '@/lib/trust/label-lod';
 import { solarEmber as E } from '@/components/recovery/solar-ember';
 import { KnowMapNotices, KnowReadingNotice } from '@/components/trust/KnowRunNotices';
+import { GlideLabel, GlideLine, GlideStar, MapGlideProvider, useMapGlide } from '@/components/trust/MapGlide';
 import { CardMenuItem } from '@/components/ui/CardActionMenu';
 import { FirstVisitHint } from '@/components/ui/FirstVisitHint';
 import { ContactActionCard } from '@/components/contacts/ContactActionCard';
@@ -504,9 +506,12 @@ export function TrustMap({
     return () => ro.disconnect();
   }, [viewportElRef, fullscreen]);
 
+  // Another owner, another session or another size of the world: everything is placed at once (map-glide.ts).
+  const glide = useMapGlide(layout.nodes, `${ownerFingerprint} ${sessionLayoutEpoch()} ${world}`);
+
   const posById = useMemo(() => {
     const m = new Map<string, { x: number; y: number }>();
-    for (const n of layout.nodes) m.set(n.id, n);
+    for (const n of layout.nodes) if (!m.has(n.id)) m.set(n.id, n); // two rows of one person: the first star has the lines
     return m;
   }, [layout.nodes]);
 
@@ -1033,8 +1038,9 @@ export function TrustMap({
           .tm-node.tm-enter { animation: tm-grow .72s cubic-bezier(.2,.8,.2,1) both; }
           .tm-node.tm-ignite { animation: tm-ignite 1.05s cubic-bezier(.16,1,.3,1) both; }
           .tm-ignite-halo { animation: tm-ignite-halo 1.05s ease-out both; pointer-events: none; }
-          .tm-edge, .tm-label, .tm-cluster { opacity: var(--tm-o, 1); animation: tm-fade .72s ease-out both; }
-          .tm-self { animation: tm-fade .55s ease-out both; }
+          /* backwards, never both: a fade that holds its end stays at work in the browser, and 1,200 of them stop the picture for half a second at each new line. */
+          .tm-edge, .tm-label, .tm-cluster { opacity: var(--tm-o, 1); animation: tm-fade .72s ease-out backwards; }
+          .tm-self { animation: tm-fade .55s ease-out backwards; }
           .tm-pending { animation: tm-pulse 1.8s ease-in-out infinite; }
           .tm-spoke-known { stroke-linecap: round; }
           .tm-spoke-verified { stroke-linecap: round; }
@@ -1086,6 +1092,7 @@ export function TrustMap({
           }
         `}</style>
 
+        <MapGlideProvider value={glide}>
         <svg
           data-testid="trust-map-svg"
           viewBox={`${cam.x} ${cam.y} ${cam.w} ${cam.h}`}
@@ -1099,11 +1106,11 @@ export function TrustMap({
           {/* Owner-authored group cluster chords */}
           <g>
             {chords.map((ch, i) => {
-              const a = layout.nodes.find((n) => n.id === ch.a);
-              const b = layout.nodes.find((n) => n.id === ch.b);
+              const a = posById.get(ch.a);
+              const b = posById.get(ch.b);
               if (!a || !b) return null;
               return (
-                <line
+                <GlideLine a={ch.a} b={ch.b}
                   key={`c-${ch.tag}-${ch.a}-${ch.b}`}
                   className="tm-cluster"
                   data-testid="trust-cluster-edge"
@@ -1116,10 +1123,10 @@ export function TrustMap({
                   strokeOpacity={0.28}
                   strokeWidth={0.9}
                   strokeDasharray="2 3"
-                  style={{ ['--tm-o' as string]: 0.9, animationDelay: `${0.05 + i * 0.02}s` }}
+                  style={{ ['--tm-o' as string]: 0.9, animationDelay: fadeDelay(i, 0.05) }}
                 >
                   <title>{`Group · ${ch.tag}`}</title>
-                </line>
+                </GlideLine>
               );
             })}
           </g>
@@ -1130,11 +1137,11 @@ export function TrustMap({
               const pe = c as EdgeExtras;
               const intro = pe.pending_intro;
               if (!intro?.introduced_by_fp) return null;
-              const from = layout.nodes.find((n) => n.id === intro.introduced_by_fp);
-              const to = layout.nodes.find((n) => n.id === graphKey(c));
+              const from = posById.get(intro.introduced_by_fp);
+              const to = posById.get(graphKey(c));
               if (!from || !to) return null;
               return (
-                <line
+                <GlideLine a={intro.introduced_by_fp} b={graphKey(c)}
                   key={`intro-${c.id}`}
                   className="tm-edge"
                   data-testid="trust-intro-edge"
@@ -1149,7 +1156,7 @@ export function TrustMap({
                   style={{ ['--tm-o' as string]: LINE_SETTLED }}
                 >
                   <title>{`Introduction · ${intro.introduced_by} → ${c.peer_name}`}</title>
-                </line>
+                </GlideLine>
               );
             })}
           </g>
@@ -1166,11 +1173,11 @@ export function TrustMap({
                   ? 'tm-edge tm-spoke-verified'
                   : 'tm-edge tm-spoke-known';
               const line = centerLinePaint(visual);
-              const delay = { ['--tm-o' as string]: LINE_SETTLED, animationDelay: `${0.08 + i * 0.02}s` };
+              const delay = { ['--tm-o' as string]: LINE_SETTLED, animationDelay: fadeDelay(i, 0.08) };
               return (
                 <g key={`e-${n.id}`}>
                   {visual.spokeGlow && (
-                    <line
+                    <GlideLine a={layout.self.id} b={n.id}
                       className="tm-edge"
                       x1={layout.self.x}
                       y1={layout.self.y}
@@ -1179,12 +1186,12 @@ export function TrustMap({
                       stroke={visual.haloStroke || visual.spokeStroke}
                       strokeOpacity={0.28}
                       strokeWidth={5.5}
-                      style={{ ['--tm-o' as string]: 0.85, animationDelay: `${0.08 + i * 0.02}s` }}
+                      style={{ ['--tm-o' as string]: 0.85, animationDelay: fadeDelay(i, 0.08) }}
                     />
                   )}
                   {visual.spokeStyle === 'dual-thin'
                     ? offsetSpokePair(layout.self.x, layout.self.y, n.x, n.y).map((seg, si) => (
-                        <line
+                        <GlideLine a={layout.self.id} b={n.id}
                           key={`dual-${si}`}
                           className={spokeClass}
                           data-testid={si === 0 ? 'trust-edge' : 'trust-edge-pair'}
@@ -1202,7 +1209,7 @@ export function TrustMap({
                         />
                       ))
                     : (
-                    <line
+                    <GlideLine a={layout.self.id} b={n.id}
                       className={spokeClass}
                       data-testid="trust-edge"
                       data-spoke={lane}
@@ -1227,14 +1234,14 @@ export function TrustMap({
           {/* Witnessed open-visibility peer mesh — Know and Trust between contacts, not tags */}
           <g>
             {peerChords.map((ch, i) => {
-              const a = layout.nodes.find((n) => n.id === ch.a);
-              const b = layout.nodes.find((n) => n.id === ch.b);
+              const a = posById.get(ch.a);
+              const b = posById.get(ch.b);
               if (!a || !b) return null;
               const trust = ch.layer === 'trust';
               return (
                 <g key={`peer-${ch.layer}-${ch.a}-${ch.b}`}>
                   {trust ? (
-                    <line
+                    <GlideLine a={ch.a} b={ch.b}
                       className="tm-cluster"
                       x1={a.x}
                       y1={a.y}
@@ -1243,10 +1250,10 @@ export function TrustMap({
                       stroke="#fff8ee"
                       strokeOpacity={0.22}
                       strokeWidth={4.4}
-                      style={{ ['--tm-o' as string]: 0.85, animationDelay: `${0.08 + i * 0.02}s` }}
+                      style={{ ['--tm-o' as string]: 0.85, animationDelay: fadeDelay(i, 0.08) }}
                     />
                   ) : null}
-                  <line
+                  <GlideLine a={ch.a} b={ch.b}
                     className={trust ? 'tm-cluster tm-peer-trust' : 'tm-cluster tm-peer-know'}
                     data-testid="trust-peer-chord"
                     data-layer={ch.layer}
@@ -1257,12 +1264,12 @@ export function TrustMap({
                     stroke={trust ? '#fff6e8' : KNOW_LINE.stroke}
                     strokeOpacity={trust ? 0.92 : KNOW_LINE.opacity}
                     strokeWidth={trust ? 2.05 : KNOW_LINE.width}
-                    style={{ ['--tm-o' as string]: LINE_SETTLED, animationDelay: `${0.08 + i * 0.02}s` }}
+                    style={{ ['--tm-o' as string]: LINE_SETTLED, animationDelay: fadeDelay(i, 0.08) }}
                   >
                     <title>
                       {trust ? TRUST_RECIPE_COPY.peerTrustChord : TRUST_RECIPE_COPY.peerKnowChord}
                     </title>
-                  </line>
+                  </GlideLine>
                 </g>
               );
             })}
@@ -1274,8 +1281,8 @@ export function TrustMap({
               const verified = !!edge && ownerHasVerified(edge);
               const visual = visualOf(edge, verified);
               return (
+                <GlideStar key={n.id} id={n.id}>
                 <ContactNode
-                  key={n.id}
                   node={n}
                   index={i}
                   selected={focusId === n.id}
@@ -1289,6 +1296,7 @@ export function TrustMap({
                   searchDim={searchActive && !searchHitIds.has(n.id)}
                   onSelect={handleNodeClick}
                 />
+                </GlideStar>
               );
             })}
           </g>
@@ -1358,8 +1366,11 @@ export function TrustMap({
           {labels
             .filter((l) => l.textY > 10 && l.textY < vpSize.h - 88)
             .map((l) => (
-            <span
+            <GlideLabel
               key={l.id}
+              id={l.id}
+              sx={vpSize.w / Math.max(cam.w, 1e-6)}
+              sy={vpSize.h / Math.max(cam.h, 1e-6)}
               style={{
                 position: 'absolute',
                 left: l.x,
@@ -1373,7 +1384,7 @@ export function TrustMap({
               }}
             >
               {l.name}
-            </span>
+            </GlideLabel>
           ))}
           <span
             style={{
@@ -1389,6 +1400,7 @@ export function TrustMap({
             You
           </span>
         </div>
+        </MapGlideProvider>
 
         <GalaxyGateMembrane count={gateCount} sparkIds={gateSparks} onOpen={() => setGateOpen(true)} />
 
@@ -1927,7 +1939,7 @@ function ContactNode({
       data-graph-node={node.id}
       style={{
         ['--tm-o' as string]: searchDim ? 0.22 : node.opacity,
-        animationDelay: `${index * 0.025}s`,
+        animationDelay: fadeDelay(index, 0, 0.025),
         cursor: 'pointer',
       }}
       onClick={(e) => {
