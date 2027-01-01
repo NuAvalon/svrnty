@@ -36,6 +36,9 @@ export const DOMAIN_MAILBOX_ACK = 'svrnty:mailbox-ack:v1';
 // non-transferable: only deriveMailboxId(sub)'s key-holder can redeem it.
 export const DOMAIN_MAILBOX_CLAIM = 'svrnty:mailbox-claim:v1';
 
+// An open connection (live/route.ts): the poll's claim under a DISTINCT domain, so a captured poll proof opens nothing and a live proof polls nothing.
+export const DOMAIN_MAILBOX_LIVE = 'svrnty:mailbox-live:v1';
+
 /** The HTTP header carrying the base64url(JSON) owner-auth bundle for both poll (GET) and ack (POST). */
 export const OWNER_AUTH_HEADER = 'x-svrnty-owner-auth';
 
@@ -251,6 +254,32 @@ export async function signMailboxClaimRequest(args: {
   return { [OWNER_AUTH_HEADER]: encodeBundle(bundleFrom({ ...args, publicKeyArmored }, nonce, sig)) };
 }
 
+/** Build the owner-auth header for an open connection to `mailboxId`. The same claim as a poll, under DOMAIN_MAILBOX_LIVE. */
+export async function signMailboxLiveRequest(args: {
+  mailboxId: string;
+  fingerprint: string;
+  publicKeyArmored: string;
+  privateKeyArmored: string;
+  passphrase: string;
+  cycle?: UnlockCycle; // per-poll-cycle unlock shared by poll + ack signing (N10/N12)
+  now: number;
+  kemPublicKey?: string;
+  sigPublicKey?: string;
+}): Promise<Record<string, string>> {
+  const nonce = randomNonce();
+  const sig = await signWithEnvelope(
+    DOMAIN_MAILBOX_LIVE,
+    pollSigningInput({ mailbox_id: args.mailboxId, nonce, ts: args.now }),
+    args.privateKeyArmored,
+    args.passphrase,
+    undefined,
+    args.cycle,
+  );
+  // The relay gets the same key under a neutral user id, never the stored one with the owner's name and email.
+  const publicKeyArmored = await relayPublicKeyFor(args);
+  return { [OWNER_AUTH_HEADER]: encodeBundle(bundleFrom({ ...args, publicKeyArmored }, nonce, sig)) };
+}
+
 // ── SERVER (Next API route): verify a poll / ack request is from the mailbox owner ──
 // Verified BEFORE any store access → a non-owner never reaches the store (I-4 anti-oracle). Returns
 // false, never throws — a verifier refuses.
@@ -284,6 +313,14 @@ export async function verifyMailboxClaimAuth(request: Request, mailboxId: string
   if (!bundle) return false;
   const input = pollSigningInput({ mailbox_id: mailboxId, nonce: bundle.nonce, ts: bundle.ts });
   return verifyOwner(bundle, DOMAIN_MAILBOX_CLAIM, input, mailboxId, now);
+}
+
+/** Verify that an open connection is asked for by the mailbox owner. Returns false, never throws. */
+export async function verifyMailboxLiveAuth(request: Request, mailboxId: string, now: number): Promise<boolean> {
+  const bundle = decodeBundle(request.headers.get(OWNER_AUTH_HEADER));
+  if (!bundle) return false;
+  const input = pollSigningInput({ mailbox_id: mailboxId, nonce: bundle.nonce, ts: bundle.ts });
+  return verifyOwner(bundle, DOMAIN_MAILBOX_LIVE, input, mailboxId, now);
 }
 
 async function verifyOwner(

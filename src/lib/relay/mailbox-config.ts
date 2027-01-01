@@ -56,6 +56,13 @@ export interface MailboxConfig {
    * before any decode or signature check. Deposits to a v2 id are unaffected. A v2 request that verifies is used up, as in v1 (owner-replay-cache.ts).
    */
   ownerV2Enabled: boolean;
+  /** Open connections to a mailbox (live-streams.ts). Default false. Also off while either wait below is unset: that wait is a choice, not a default. */
+  liveEnabled: boolean;
+  /** The random wait between a stored letter and the "look" it causes, in ms. Shorter = livelier, longer = harder to match a letter to an address. 0 = not chosen. */
+  liveWaitMinMs: number;
+  liveWaitMaxMs: number;
+  /** Most connections this process holds at once, over everybody: a mailbox costs a stranger nothing, so the limits per mailbox and address don't protect the memory. */
+  liveMax: number;
   /**
    * §5.1 LAUNCH seam: when true (svrnty.is nursery profile), mailbox CREATION is gated behind an
    * explicit owner-claim carrying an invite_token+chain. That claim machinery lands WITH the invite
@@ -87,6 +94,10 @@ export function mailboxConfig(): MailboxConfig {
     ownerRateLimitIpCap: intEnv('RELAY_OWNER_RATE_LIMIT_IP_CAP', 50_000),
     replayCacheMax: intEnv('RELAY_REPLAY_CACHE_MAX', 100_000),
     ownerV2Enabled: boolEnv('RELAY_OWNER_V2_ENABLED', false),
+    liveEnabled: boolEnv('RELAY_LIVE_ENABLED', false),
+    liveWaitMinMs: intEnv('RELAY_LIVE_WAIT_MIN_MS', 0),
+    liveWaitMaxMs: intEnv('RELAY_LIVE_WAIT_MAX_MS', 0),
+    liveMax: intEnv('RELAY_LIVE_MAX', 2_000),
     inviteRequired: boolEnv('INVITE_REQUIRED', false),
     diskWatermarkPct: Math.min(intEnv('RELAY_DISK_WATERMARK_PCT', 80), 100),
     mailboxBytesCap: intEnv('RELAY_MAILBOX_BYTES_CAP', 128 * 1024 * 1024),
