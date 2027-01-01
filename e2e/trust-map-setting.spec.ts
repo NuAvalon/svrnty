@@ -1,7 +1,7 @@
 import { deleteList } from './helpers/delete-suppression-list';
 import { confirmRecovery } from './fixtures/confirm-recovery';
 import { test, expect, type Browser, type Page } from '@playwright/test';
-import { execFileSync } from 'node:child_process';
+import { bundleForPage } from './helpers/bundle-for-page';
 
 test.use({ bypassCSP: true }); // the harness is injected with addScriptTag, which the page's script policy refuses, as it should
 
@@ -13,7 +13,7 @@ const P1 = hex(1);
 
 // circomlibjs is reached by client-store only through a dynamic import() on the flagged beacon path; esbuild must resolve it at build time and these harnesses never call it.
 const bundle = (file: string): string =>
-  execFileSync('node_modules/.bin/esbuild', [file, '--bundle', '--format=iife', '--platform=browser', '--alias:@=./src', '--external:circomlibjs'], { encoding: 'utf8', maxBuffer: 32 * 1024 * 1024 });
+  bundleForPage(file);
 
 async function mint(page: Page, name: string) {
   await page.goto(APP);

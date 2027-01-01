@@ -31,6 +31,6 @@ const out = await build({
   entryPoints: ['e2e/helpers/notes-inbox-owner-harness.tsx'],
   bundle: true, write: false, format: 'iife', platform: 'browser', jsx: 'automatic',
   alias: { '@': './src' }, external: ['circomlibjs'], plugins: [plugin], logLevel: 'error',
-  define: { 'process.env.NODE_ENV': '"development"' },
+  define: { 'process.env.NODE_ENV': '"development"', 'process.env.NEXT_PUBLIC_KNOW_TEST_BUILD': '""' }, // the second: see bundle-for-page.ts
 });
 process.stdout.write(out.outputFiles[0].text);

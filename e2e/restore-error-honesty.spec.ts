@@ -2,8 +2,8 @@ import { confirmRecovery } from './fixtures/confirm-recovery';
 import { test, expect, type Page, type Browser } from '@playwright/test';
 import { writeFileSync } from 'node:fs';
 import { createCipheriv, pbkdf2Sync, randomBytes } from 'node:crypto';
-import { execFileSync } from 'node:child_process';
 import { RESTORE_MESSAGES } from '../src/lib/identity/restore-errors';
+import { bundleForPage } from './helpers/bundle-for-page';
 
 /**
  * What the restore screen says when a restore fails, through the real screens.
@@ -23,7 +23,7 @@ test.setTimeout(240_000);
 test.describe.configure({ mode: 'serial' });
 
 const bundle = (file: string): string =>
-  execFileSync('node_modules/.bin/esbuild', [file, '--bundle', '--format=iife', '--platform=browser', '--alias:@=./src', '--external:circomlibjs'], { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 });
+  bundleForPage(file);
 
 declare global { interface Window { __bk: { all(fp: string, pw: string): Promise<unknown> } } }
 

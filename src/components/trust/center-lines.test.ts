@@ -95,7 +95,7 @@ describe('the line to the center', () => {
     const v = visualForEdge(edge(intro));
     assert.equal(v.shape, 'dashed-hollow');
     assert.ok(v.svgDasharray);
-    const chord = MAP.replace(/\s+/g, ' ').match(/<line key=\{`intro-\$\{c\.id\}`\}.*?<\/line>/)?.[0] ?? '';
+    const chord = MAP.replace(/\s+/g, ' ').match(/<GlideLine a=\{[^}]*\} b=\{[^}]*\} key=\{`intro-\$\{c\.id\}`\}.*?<\/GlideLine>/)?.[0] ?? '';
     assert.match(chord, /className="tm-edge"/); // it doesn't pulse: a pulse takes the line below what can be seen
     assert.match(chord, /stroke=\{INTRO_LINE\.stroke\} strokeOpacity=\{INTRO_LINE\.opacity\} strokeWidth=\{INTRO_LINE\.width\} strokeDasharray=\{INTRO_LINE\.dash\}/);
   });

@@ -1,11 +1,11 @@
 import { confirmRecovery } from './fixtures/confirm-recovery';
 import { test, expect, type Page } from '@playwright/test';
-import { execFileSync } from 'node:child_process';
 import { seedAliceWithBob } from './fixtures/deposit-note';
+import { bundleForPage } from './helpers/bundle-for-page';
 
 const PASS = 'e2e-passphrase-1234'; // the one genesis() below uses
 const bundle = (file: string): string =>
-  execFileSync('node_modules/.bin/esbuild', [file, '--bundle', '--format=iife', '--platform=browser', '--alias:@=./src', '--external:circomlibjs'], { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 });
+  bundleForPage(file);
 
 /**
  * A blocked contact's book-card menu does not offer "Trust". Blocking means "I do not want this person reaching me";

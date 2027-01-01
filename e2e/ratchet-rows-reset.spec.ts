@@ -1,9 +1,9 @@
 import { confirmRecovery } from './fixtures/confirm-recovery';
 import { test, expect, devices, type Page } from '@playwright/test';
-import { execFileSync } from 'node:child_process';
 import { seedAliceWithBob } from './fixtures/deposit-note';
 import { resetCountLine, resetExplainer, resetButtonLabel, namedRow } from '../src/components/notes/ratchet-rows';
 import { RESET_UNAVAILABLE_HINT_HELD, RESET_UNAVAILABLE_HINT_RECORDED } from '../src/components/notes/ratchet-reset-copy';
+import { bundleForPage } from './helpers/bundle-for-page';
 
 // These specs inject a test harness with addScriptTag, which the page's script policy refuses, as it should.
 test.use({ bypassCSP: true });
@@ -24,7 +24,7 @@ const NAME = 'Bob';
 // circomlibjs is external: client-store reaches it only through a dynamic import() on the dark beacon path, which the app's own bundler loads lazily; esbuild
 // must resolve it at build time and it needs Node built-ins a browser bundle lacks. This harness never calls it.
 function harnessSource(): string {
-  return execFileSync('node_modules/.bin/esbuild', ['e2e/helpers/ratchet-rows-harness.ts', '--bundle', '--format=iife', '--platform=browser', '--alias:@=./src', '--external:circomlibjs'], { encoding: 'utf8', maxBuffer: 32 * 1024 * 1024 });
+  return bundleForPage('e2e/helpers/ratchet-rows-harness.ts');
 }
 
 async function genesisReceiver(page: Page, name: string) {

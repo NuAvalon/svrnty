@@ -1872,7 +1872,8 @@ for (const road of ['Block', 'hide'] as const) {
       assert.equal(await letter, fails ? 'threw' : 'took', 'control');
       assert.deepStrictEqual(await marks(), after, 'the marks after my own act are still the ones shown');
       await publisher.onHideBond(A);
-      assert.deepStrictEqual(payloadsFor(carrier.batches.flat(), A).flatMap((p) => p.eBumps ?? []).map((bump) => bump.e), [51, 52]);
+      // Every full set says the present epoch again: my own act, the two looks in between, then the last hide. Never a lower one.
+      assert.deepStrictEqual(payloadsFor(carrier.batches.flat(), A).flatMap((p) => p.eBumps ?? []).map((bump) => bump.e), [51, 51, 51, 52]);
     });
   }
 }
@@ -1916,9 +1917,7 @@ test('E10 a bond list that still shows the old bond once does not bring its gene
   assert.deepStrictEqual(told, [1, 2, 3]);
 });
 
-// W: a partner's change goes to everybody at once. Past a number no person reaches, one in ten minutes goes, merged.
-const BURST = 30;
-const EVERY = 10 * 60_000;
+// W: a partner's change goes to everybody at once, however many there are: nothing is held back on this phone.
 function windowed(over: { stateStore?: LinePublisherArgs['stateStore']; at?: number } = {}) {
   const clock = { now: over.at ?? NOW };
   const carrier = new FakeCarrier();
@@ -1945,16 +1944,7 @@ function memoryStore() {
   return { load: async () => saved && structuredClone(saved), save: async (s: PublisherPersistedState) => { saved = structuredClone(s); }, now: () => saved };
 }
 
-/** Uses up partner A's changes at one moment, then sends one more, which waits. */
-async function pastTheCeiling(w: ReturnType<typeof windowed>) {
-  await w.publisher.publish();
-  for (let e = 1; e <= BURST; e += 1) await w.bump(A, e);
-  const n = w.toV();
-  await w.bump(A, BURST + 1);
-  assert.equal(w.toV(), n, 'control: this one waits');
-}
-
-for (const n of [1, 5, 20, BURST]) {
+for (const n of [1, 5, 31, 300]) {
   test(`W1 ${n} changes of one partner, a second apart: each goes to a third person at once, and nothing after them`, async () => {
     const w = windowed();
     await w.publisher.publish();
@@ -1965,91 +1955,26 @@ for (const n of [1, 5, 20, BURST]) {
       w.clock.now += 1000;
     }
     const before = w.toV();
-    w.clock.now += 60 * EVERY;
+    w.clock.now += 10 * 60 * 60_000;
     await w.publisher.publishDue(w.clock.now);
     assert.equal(w.toV(), before);
   });
 }
 
-test('W1b 3,600 changes of one partner in an hour: the burst and one in ten minutes, and the last epoch is the one shown', async () => {
-  const w = windowed();
-  await w.publisher.publish();
-  const before = w.toV();
-  for (let e = 1; e <= 3600; e += 1) {
-    await w.bump(A, e);
-    await w.publisher.publishDue(w.clock.now);
-    w.clock.now += 1000;
-  }
-  const sent = w.toV() - before;
-  assert.ok(sent >= BURST + 5 && sent <= BURST + 6, `${sent}`);
-  w.clock.now += EVERY;
-  await w.publisher.publishDue(w.clock.now);
-  const fresh = windowed();
-  await fresh.publisher.publish();
-  await fresh.bump(A, 3600);
-  assert.deepStrictEqual(await w.marksAtV(), await fresh.marksAtV());
-});
-
-test('W2 the ceiling is per partner, the one that waits goes one step later, and it counts too', async () => {
-  const w = windowed();
-  await pastTheCeiling(w);
-  let n = w.toV();
-  await w.bump(C, 1);
-  assert.equal(w.toV(), n + 1, 'another partner goes at once'); // and takes the waiting one along
-  w.clock.now += EVERY / 2;
-  await w.bump(A, BURST + 2);
-  await w.publisher.publish(); // served by mine, half a step on
-  n = w.toV();
-  w.clock.now += EVERY / 2;
-  await w.bump(A, BURST + 3);
-  await w.publisher.publishDue(w.clock.now);
-  assert.equal(w.toV(), n, 'served half a step ago');
-  w.clock.now += EVERY / 2;
-  await w.publisher.publishDue(w.clock.now);
-  assert.equal(w.toV(), n + 1);
-});
-
-test('W3 while one waits, other letters from that partner start nothing either', async () => {
-  const w = windowed();
-  await pastTheCeiling(w);
-  const n = w.toV();
-  for (let i = 0; i < 5; i += 1) {
-    await w.letter(A, {});
-    await w.bump(A, BURST + 1);
-  }
-  assert.equal(w.toV(), n);
-});
-
-test('W4 a cut from a partner and my own acts never wait, and take the waiting one along', async () => {
-  const acts: Array<[string, (w: ReturnType<typeof windowed>) => Promise<unknown>]> = [
-    ['their cut', (w) => w.letter(A, { cut: true })],
-    ['my Block', (w) => w.publisher.onRemoveOrBlock(X)],
-    ['my hide', (w) => w.publisher.onHideBond(A)],
-    ['any publish', (w) => w.publisher.publish()],
-  ];
-  for (const [name, act] of acts) {
-    const w = windowed();
-    await pastTheCeiling(w);
-    const n = w.toV();
-    await act(w);
-    assert.equal(w.toV(), n + 1, name);
-    w.clock.now += 2 * EVERY;
-    await w.publisher.publishDue(w.clock.now);
-    assert.equal(w.toV(), n + 1, `${name}: nothing is owed after it`);
-  }
-});
-
-test('W5 the app closes while one waits: after a restart it goes when its time has come, or at the first look if that has passed', async () => {
-  for (const [away, atOnce] of [[1000, false], [EVERY + 1, true]] as const) {
-    const stateStore = memoryStore();
-    await pastTheCeiling(windowed({ stateStore }));
-    const again = windowed({ stateStore, at: NOW + away });
-    await again.publisher.publishDue(again.clock.now);
-    assert.equal(again.toV(), atOnce ? 1 : 0, `${away}`);
-    await again.publisher.publishDue(NOW + Math.max(away, EVERY));
-    assert.equal(again.toV(), 1);
-    assert.equal(stateStore.now()?.publishOwed, false);
-  }
+test('W5 a stored state from before this change, with a time for its owed publish far ahead: the first look makes it', async () => {
+  const stateStore = memoryStore();
+  const old = windowed({ stateStore });
+  await old.publisher.publish();
+  old.carrier.failNextBatch = true;
+  await assert.rejects(old.bump(A, 1), /batch failed/);
+  const kept = stateStore.now()!;
+  assert.equal(kept.publishOwed, true, 'control: it is owed');
+  assert.equal('publishOwedFrom' in kept, false, 'the time is not stored any more');
+  await stateStore.save({ ...kept, publishOwedFrom: NOW + 10 * 60_000 } as PublisherPersistedState);
+  const again = windowed({ stateStore, at: NOW + 1000 });
+  await again.publisher.publishDue(again.clock.now);
+  assert.equal(again.toV(), 1);
+  assert.equal(stateStore.now()?.publishOwed, false);
 });
 
 test('W6 changes that arrive while a publish is going are merged into the one after it', async () => {
@@ -2087,53 +2012,18 @@ test('W7 a publish that fails stays owed: the same letter makes it at once, publ
   assert.equal(w.toV() - n, 2);
 });
 
-test('W8 the clock is set back while one waits: it goes, and so does the next, rather than waiting for a time far off', async () => {
-  const w = windowed();
-  await pastTheCeiling(w);
-  const n = w.toV();
-  w.clock.now -= 30 * DAY;
-  await w.publisher.publishDue(w.clock.now);
-  assert.equal(w.toV(), n + 1);
-  await w.bump(A, BURST + 2);
-  assert.equal(w.toV(), n + 2);
-});
-
-test('W9 a waiting letter whose store fails leaves no mark: when it comes again one step later it goes at once', async () => {
+test('W9 a letter whose store fails starts nothing and is not half taken: when it comes again it goes at once', async () => {
   const stateStore = memoryStore();
   const w = windowed({ stateStore });
   await w.publisher.publish();
-  for (let e = 1; e <= BURST; e += 1) await w.bump(A, e);
+  const n = w.toV();
   const save = stateStore.save;
   stateStore.save = async () => { throw new Error('planned'); };
-  await assert.rejects(w.bump(A, BURST + 1), /planned/);
+  await assert.rejects(w.bump(A, 1), /planned/);
+  assert.equal(w.toV(), n, 'control: nothing went out');
   stateStore.save = save;
-  w.clock.now += EVERY;
-  await w.bump(C, 1); // somebody else's publish
-  const n = w.toV();
-  await w.bump(A, BURST + 1);
+  await w.bump(A, 1);
   assert.equal(w.toV(), n + 1);
-});
-
-test('W10 however often my own publishes take a waiting one along, the partner\'s next is at most one step away', async () => {
-  const stateStore = memoryStore();
-  const w = windowed({ stateStore });
-  await pastTheCeiling(w);
-  for (let e = BURST + 2; e < BURST + 12; e += 1) {
-    await w.publisher.publish();
-    await w.bump(A, e);
-  }
-  assert.equal(stateStore.now()?.publishOwedFrom, w.clock.now + EVERY);
-});
-
-test('W11 a partner\'s changes are used up and none waits: their cut and their confirmation still go at once', async () => {
-  for (const more of [{ cut: true }, { levelConfirms: [{ peer: B, level: 'trust-trust' as const }] }] as Array<Partial<LineCellPayload>>) {
-    const w = windowed();
-    await w.publisher.publish();
-    for (let e = 1; e <= BURST; e += 1) await w.bump(A, e);
-    const n = w.toV();
-    await w.letter(A, more);
-    assert.equal(w.toV(), n + 1, Object.keys(more)[0]);
-  }
 });
 
 // M: my own Block, hide, raise and leaving somebody out are owed like a partner's change when their publish fails.

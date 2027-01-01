@@ -51,9 +51,15 @@ test('NO FALLBACK: live with no ties (locked, unreadable, not rebuilt yet, withd
   assert.deepEqual(drawn(contacts, DARK).length, 2, 'control');
   assert.deepEqual(drawn(contacts, LIVE([])), []);
   assert.deepEqual(drawn(contacts, LIVE([[ANN, CAT]])), [`know:${ANN}|${CAT}`], 'exactly the ties, never both sources');
-  // The live arm of the constructor can't run while the switch is off, so its rule is pinned on the source.
-  const src = readFileSync(join(process.cwd(), 'src/lib/trust/peer-trust-chords.ts'), 'utf8');
-  assert.match(src, /const live = isKnowLinesLive\(\);\n  return \{ live, pairs: live && read\?\.state === 'ok' \? read\.value : \[\] \};/);
+  // The constructor itself, as a build with Know on runs it: the lines of a whole answer and those found so far, and nothing for any other state.
+  const value: KnowPair[] = [[ANN, BEN]];
+  const reads = [{ state: 'ok', value }, { state: 'reading', value }, { state: 'unreadable' }, undefined, { state: 'unreadable', value }, { state: 'a new one', value }] as never[];
+  const before = process.env.NEXT_PUBLIC_KNOW_TEST_BUILD;
+  process.env.NEXT_PUBLIC_KNOW_TEST_BUILD = 'true';
+  try {
+    assert.deepEqual(reads.map((r) => knowLayerSource(r)), [LIVE(value), LIVE(value), LIVE([]), LIVE([]), LIVE([]), LIVE([])]);
+  } finally { if (before === undefined) delete process.env.NEXT_PUBLIC_KNOW_TEST_BUILD; else process.env.NEXT_PUBLIC_KNOW_TEST_BUILD = before; }
+  assert.deepEqual(reads.map((r) => knowLayerSource(r)), reads.map(() => DARK), 'as shipped');
 });
 
 test('who gets no line: blocked in either form, pending, not in my book, a blocked second row in any spelling, two rows of one id', () => {

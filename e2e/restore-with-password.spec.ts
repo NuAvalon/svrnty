@@ -2,8 +2,8 @@ import { confirmRecovery } from './fixtures/confirm-recovery';
 import { test, expect, type Page, type BrowserContext, type Browser } from '@playwright/test';
 import { writeFileSync } from 'node:fs';
 import { createCipheriv, pbkdf2Sync, randomBytes } from 'node:crypto';
-import { execFileSync } from 'node:child_process';
 import { RESTORE_MESSAGES } from '../src/lib/identity/restore-errors';
+import { bundleForPage } from './helpers/bundle-for-page';
 
 /**
  * A full backup restored on a device with no session yet, through the real screens, checked against the real IndexedDB.
@@ -27,7 +27,7 @@ test.setTimeout(900_000);
 test.describe.configure({ mode: 'serial' });
 
 const bundle = (file: string): string =>
-  execFileSync('node_modules/.bin/esbuild', [file, '--bundle', '--format=iife', '--platform=browser', '--alias:@=./src', '--external:circomlibjs'], { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 });
+  bundleForPage(file);
 const HARNESS = bundle('e2e/helpers/restore-harness.ts');
 
 type Backup = { identity: { identity: { fingerprint: string; public_key: string; name?: string }; post_quantum?: Record<string, string> }; keys: { privateKey: string; passphrase: string }; contacts: Array<Record<string, unknown>>; [k: string]: unknown };
