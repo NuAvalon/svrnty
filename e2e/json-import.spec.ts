@@ -1,9 +1,9 @@
 import { confirmRecovery } from './fixtures/confirm-recovery';
 import { test, expect, type Browser, type Page } from '@playwright/test';
 import { generateKey, readPrivateKey, decryptKey } from 'openpgp';
-import { execFileSync } from 'node:child_process';
 import { mintCanonicalFingerprint } from '../src/lib/identity/fingerprint';
 import { generatePQKeypairBundle, uint8ToBase64 } from '../src/lib/crypto/pq';
+import { bundleForPage } from './helpers/bundle-for-page';
 
 // #765: the JSON contact-book import, driven through the real app. The bug it guards: the import dropped
 // pq_kem_public_key / pq_sig_public_key, so every key-bound contact failed its binding and 0 were imported.
@@ -44,7 +44,7 @@ const book = (contacts: FileContact[]) => JSON.stringify({ contacts, exported_at
 // What the STORE holds for each contact, read through the app's own store code in a harness bundle. The plain export no longer carries a trust label, so the file cannot be the oracle for
 // "an import never takes trust from a file". The harness is injected with addScriptTag, which the page's script policy refuses, as it should: these contexts bypass it.
 const bundle = (file: string): string =>
-  execFileSync('node_modules/.bin/esbuild', [file, '--bundle', '--format=iife', '--platform=browser', '--alias:@=./src', '--external:circomlibjs'], { encoding: 'utf8', maxBuffer: 32 * 1024 * 1024 });
+  bundleForPage(file);
 type StoredTrust = { trust_level: string; trusted: boolean; owner_verify: boolean; verification: boolean; metadata_owner_verify: boolean };
 /** What a contact that no one has verified looks like in the store: not trusted by level, flag or any stamp. */
 const UNTRUSTED: StoredTrust = { trust_level: 'unverified', trusted: false, owner_verify: false, verification: false, metadata_owner_verify: false };

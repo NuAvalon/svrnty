@@ -183,6 +183,11 @@ export interface CarrierOutgoing {
   breakKind?: boolean;
   /** An update that ends the pair: the receiver hands it to its feature whatever its break counter. */
   cut?: boolean;
+  /**
+   * This update says everything anew: what still waits for this contact under the same tag, never left and is replaceable (CarrierDeps) goes
+   * out of the way. Several with it in one call are one set, in order. The new ones take the waiting ones' places and wait as those did.
+   */
+  replaces?: boolean;
   /** The sender's own tag for this update (at most MAX_REF_LEN characters): onPhoneAcked reports it (again if a listener threw or the app stopped first), across renumbering and a new key set. */
   ref?: string;
   body: Uint8Array;
@@ -275,15 +280,18 @@ export interface CarrierTransport {
    * cell i. A reply whose peer is not cell i's counts as not accepted.
    */
   depositBatch(
-    cells: { peer: string; sealed: Uint8Array }[],
-  ): Promise<{ peer: string; mailboxAck: boolean; holdUntil?: number; remaining?: number; deferred?: boolean }[]>;
+    cells: { peer: string; sealed: Uint8Array; rank?: number }[],
+  ): Promise<{ peer: string; mailboxAck: boolean; holdUntil?: number; remaining?: number; deferred?: boolean; neverLeft?: boolean }[]>;
   /**
    * What the relay stores for a cell of this sealed length (the envelope as posted): the carrier counts its hourly headroom in it. Told
    * only the length. Anything but a whole number at least that length, or a throw, holds the cell for a retry (sizeFaults); no fallback.
    */
   storedSize(sealedLength: number): number;
+  // `rank`: which contact's cells leave when not all can (never the order of those that do: the relay sees that): 0 a cut, 1 anything else (also without one), 2 what a newer update may replace.
   // `deferred: true` = the transport held the cell back, for its own window or because the relay said "too many requests"; holdUntil is
   // the time the transport gives. Never accepted, never counted as a refusal: like a cell held for our own headroom, the wait does not grow.
+  // `neverLeft: true` = NO request went out for this cell in this call, so nobody can have stored it. Not the same as deferred: a cell that was
+  // answered "too many requests" is deferred, but it did leave, and an answer can also be lost after the relay stored the cell.
 }
 
 /** One deposit, as the relay counts it (stored, encoded bytes), for the client's rolling-hour headroom. */
@@ -328,7 +336,7 @@ interface OutEntry {
   holdUntil?: number;
   /** Deposits refused in a row since this entry's row was last acked (mailbox or phone): drives the backoff. */
   refusals?: number;
-  /** Recorded while the row could not send yet and never sealed: its break counter and slot are set when it first leaves. */
+  /** Has never left this phone under this row's key: its break counter and slot are set when it first leaves. Back on after an upload in which it certainly did not leave. */
   waited?: true;
 }
 
@@ -502,6 +510,11 @@ export interface CarrierDeps {
    */
   diesWithSet?: string[];
   /**
+   * May a newer update that `replaces` take this one's place while it has not left? Null = no. Else the body that stands in when there is
+   * no newer one for its number: a number can't be skipped. Pure; asked of a stored body and never of a cut. Without it, or when it throws: no.
+   */
+  replaceable?(feature: string, body: Uint8Array): Uint8Array | null;
+  /**
    * The first cell that authenticates under a key set and is not refused (once per set; a hello counts), named by that
    * set's pass: the proof the pass exchange uses to promote a waiting set, or to end a leaving one when it lands on the
    * new set. It shows the contact held that set's key, not when. The carrier reports; it writes no key rows.
@@ -531,7 +544,12 @@ export interface CarrierDeps {
 
 /** Why sendEach skipped one contact: no current key; the contact was ended; its row cannot be read; its key is at the seal limit (a new pass exchange is needed); anything else. */
 export type SendSkip = 'no-key' | 'ended' | 'unreadable' | 'relink' | 'failed';
-export type SendOutcome = { peer: string; seq: bigint } | { peer: string; recorded: true } | { peer: string; skipped: SendSkip };
+/**
+ * `behind`: a replaceable update that doesn't replace was recorded after one that still waits; one that `replaces` would clear both.
+ * `waits`: when the call ended this update had not left this phone. A number can't be taken back, so while something waits the next update
+ * should be one that `replaces`: anything else makes the queue longer.
+ */
+export type SendOutcome = { peer: string; seq: bigint; behind?: true; waits?: true } | { peer: string; recorded: true } | { peer: string; skipped: SendSkip };
 const NO_PAIR_KEY = 'no pair key for this contact';
 const CONTACT_ENDED = 'contact ended';
 function skipOf(e: unknown): SendSkip {
@@ -752,10 +770,12 @@ function rebaseTimes(st: PeerState, now: number): boolean {
 /**
  * When one unacked update is due again (the hop rules in the header). Not acked by the mailbox: RETRY_MS, doubling with each
  * refusal up to BACKOFF_CAP_MS; a come-back time the relay named is honoured, but never past BUDGET_WINDOW_MS after the deposit,
- * so a relay can't park a Block for longer than its own budget window.
+ * so a relay can't park a Block for longer than its own budget window. One that never left was not refused: it is due at the named time
+ * itself. With the minute on top it would come after each new sending window had been used up by what is sent every second.
  */
-export function resendDueOf(e: { mailboxAck: boolean; lastDepositAt: number; holdUntil?: number; breakKind: boolean; refusals?: number; dueNow?: boolean }): number {
+export function resendDueOf(e: { mailboxAck: boolean; lastDepositAt: number; holdUntil?: number; breakKind: boolean; refusals?: number; dueNow?: boolean; waited?: boolean }): number {
   if (e.dueNow) return 0;
+  if (!e.mailboxAck && e.waited && e.holdUntil !== undefined) return Math.min(e.holdUntil, e.lastDepositAt + BUDGET_WINDOW_MS);
   if (!e.mailboxAck) {
     const n = Math.min(Math.max(e.refusals ?? 0, 1), 16);
     const due = e.lastDepositAt + Math.min(RETRY_MS * 2 ** (n - 1), BACKOFF_CAP_MS);
@@ -1217,7 +1237,12 @@ export function createUpdateCarrier(deps: CarrierDeps): UpdateCarrier {
 
   /** A cell with a seq is a tracked update or marker; one without is an ack (never tracked). */
   /** An ack cell carries the ackAnswer it was sealed with, so an ack owed again (its upload failed) is sealed with it again. */
-  type Cell = { row: string; peer: string; sealed: Uint8Array; seq?: string; ack?: true; answer?: string };
+  type Cell = {
+    row: string; peer: string; sealed: Uint8Array; seq?: string; ack?: true; answer?: string;
+    rank?: number;
+    /** Only when this upload is the entry's first leaving: what the row stored with it. Kept in memory: after a stop nobody can say that it never left. */
+    first?: { stamp: number; inner: string };
+  };
 
   /**
    * The slot for an update or an ack this phone seals. On the current key set the hook fills it; a hook that throws or returns the
@@ -1263,6 +1288,74 @@ export function createUpdateCarrier(deps: CarrierDeps): UpdateCarrier {
       }
     }
     return finished;
+  }
+
+  const SIZES = Object.keys(CLASS_BODY_SIZE) as SizeClass[];
+  /** The framed body that may stand in for this update, or null: it must go as it is. Anything unreadable is null. */
+  function standIn(inner: ReturnType<typeof decodeInner>): Uint8Array | null {
+    if (!inner || inner.cut || !deps.replaceable) return null;
+    try {
+      const body = unframeBody(inner.body);
+      const filler = body && deps.replaceable(inner.feature, body);
+      const size = SIZES.find((k) => CLASS_BODY_SIZE[k] === inner.body.length);
+      return filler instanceof Uint8Array && size ? frameBody(filler, size) : null;
+    } catch {
+      return null;
+    }
+  }
+
+  type Waiting = { e: OutEntry; seq: bigint; clear(): void };
+  /** What waits in this row, never left and may be replaced, by number; `clear` puts the stand-in into its place. */
+  function waitingOf(st: PeerState, feature?: string): Waiting[] {
+    const found: Waiting[] = [];
+    for (const e of st.out) {
+      if (e.marker || !e.waited || e.mailboxAck || e.ref !== undefined) continue;
+      const inner = decodeInner(hexToBytes(e.inner));
+      const body = standIn(inner);
+      if (!inner || !body || (feature !== undefined && inner.feature !== feature)) continue;
+      found.push({ e, seq: BigInt(e.seq), clear: () => { e.inner = bytesToHex(encodeInner({ ...inner, body })); } });
+    }
+    return found.sort((a, b) => (a.seq < b.seq ? -1 : 1));
+  }
+
+  /**
+   * The highest number from which on a new set may NOT go into waiting places: an update of this tag with that number has left, or may have
+   * (it is no longer in the row). The contact would use it after the new set, and the old state would win.
+   */
+  function lastLeft(st: PeerState, feature: string): bigint {
+    const by = new Map(st.out.map((e) => [e.seq, e]));
+    let n = BigInt(st.nextSeq) - ONE;
+    for (; n >= ONE; n--) {
+      const e = by.get(n.toString());
+      if (!e || (!e.waited && (decodeInner(hexToBytes(e.inner))?.feature ?? feature) === feature)) break;
+    }
+    return n;
+  }
+
+  /** Makes room for a contact's new set of `count` updates: the LAST usable waiting places are for the set, every other waiting one becomes a stand-in. */
+  function makeRoom(st: PeerState, feature: string, count: number) {
+    const waiting = waitingOf(st, feature);
+    const left = lastLeft(st, feature);
+    const places = waiting.filter((w) => w.seq > left).slice(-count);
+    for (const w of waiting) if (!places.includes(w)) w.clear();
+    return { places: places.map((w) => w.e), like: waiting[waiting.length - 1]?.e, breakKind: waiting.some((w) => w.e.breakKind) };
+  }
+
+  /**
+   * The time stored with a seal: up to a second before `now` and never a whole millisecond, which every other writer of it writes. So an
+   * upload's answer can tell whether the entry was sealed again meanwhile, by this tab or another.
+   */
+  const sealStamp = (now: number) => now - ((crypto.getRandomValues(new Uint32Array(1))[0] % 1_000_000) * 2 + 1) / 2048;
+
+  /** Seals one update for an upload. `fresh`: recorded by this very call, so it leaves for the first time too. */
+  async function sealEntry(r: Row, st: PeerState, e: OutEntry, now: number, fresh = false): Promise<Cell> {
+    const first = fresh || e.waited === true;
+    if (e.waited) await stampAnew(r, e);
+    const sealed = await sealUpdate(r, st, hexToBytes(e.inner));
+    e.lastDepositAt = sealStamp(now);
+    const inner = decodeInner(hexToBytes(e.inner));
+    const rank = inner?.cut ? 0 : standIn(inner) ? 2 : 1;
+    return { row: r.id, peer: r.peer, sealed, seq: e.seq, rank, ...(first ? { first: { stamp: e.lastDepositAt, inner: e.inner } } : {}) };
   }
 
   /** Stamps an update that has not left under this row's key yet: its break counter is read and its slot asked for now. */
@@ -1326,10 +1419,7 @@ export function createUpdateCarrier(deps: CarrierDeps): UpdateCarrier {
     if (!got) return;
     await helloIfSilent(r, st, cells, now);
     if (!holdsBack(st)) {
-      for (const e of got.moved) {
-        await stampAnew(r, e);
-        cells.push({ row: r.id, peer: r.peer, sealed: await sealUpdate(r, st, hexToBytes(e.inner)), seq: e.seq });
-      }
+      for (const e of got.moved) cells.push(await sealEntry(r, st, e, now));
     }
     await saveMany(new Map([[r.id, st], ...got.emptied]), true);
   }
@@ -1439,6 +1529,7 @@ export function createUpdateCarrier(deps: CarrierDeps): UpdateCarrier {
     }
     // Rows recorded in ONE grouped write before the deposit (still before anything leaves); a contact named twice reads its pending state.
     const pending = new Map<string, PeerState>();
+    const rooms = new Map<string, ReturnType<typeof makeRoom>>(); // one per contact and tag: a set of several updates replaces once
     for (const o of outs) {
       if (o.ref !== undefined && (typeof o.ref !== 'string' || o.ref.length === 0 || o.ref.length > MAX_REF_LEN)) throw new Error('bad ref');
       const mark = cells.length;
@@ -1459,19 +1550,42 @@ export function createUpdateCarrier(deps: CarrierDeps): UpdateCarrier {
         const g = await deps.gOf(o.peer);
         // While the row may not send, the update is only recorded: its break counter and slot are set when it first leaves (stampAnew),
         // so the slot here is a placeholder that never leaves the phone and slotFor is asked once, then.
-        const waits = holdsBack(st);
+        const mine = (x: CarrierOutgoing) => x.peer === o.peer && x.feature === o.feature && x.replaces === true && !x.cut;
+        const key = JSON.stringify([r.id, o.feature]);
+        if (mine(o) && !rooms.has(key)) {
+          const set = outs.filter(mine);
+          for (const x of set) frameBody(x.body, x.kind); // a body that doesn't fit fails here, before a waiting one is touched
+          rooms.set(key, makeRoom(st, o.feature, set.length));
+        }
+        const room = mine(o) ? rooms.get(key) : undefined;
+        const place = room?.places.shift();
+        const waits = holdsBack(st) || room?.like !== undefined; // a set that replaced something waits as that did, all of it: in part it would be out of order
         const slot = waits ? new Uint8Array(SLOT_BYTES) : await slotOf('update', r, g, null);
-        const inner = encodeInner({ type: 'update', g, seq, feature: o.feature, cut: !!o.cut, slot, body: frameBody(o.body, o.kind) });
-        const blob = waits ? null : await sealUpdate(r, st, inner);
-        st.nextSeq = (seq + ONE).toString();
-        const entry: OutEntry = { seq: seq.toString(), inner: bytesToHex(inner), breakKind: !!o.breakKind, sentAt: now, lastDepositAt: now, mailboxAck: false };
+        const at = place ? BigInt(place.seq) : seq;
+        const inner = encodeInner({ type: 'update', g, seq: at, feature: o.feature, cut: !!o.cut, slot, body: frameBody(o.body, o.kind) });
+        const entry: OutEntry = place ?? { seq: seq.toString(), inner: '', breakKind: false, sentAt: now, lastDepositAt: now, mailboxAck: false };
+        if (!place && room?.like) {
+          entry.lastDepositAt = room.like.lastDepositAt;
+          if (room.like.holdUntil !== undefined) entry.holdUntil = room.like.holdUntil;
+          if (room.like.refusals !== undefined) entry.refusals = room.like.refusals;
+          if (room.like.dueNow) entry.dueNow = true;
+        }
+        const old = o.cut || (!o.replaces && standIn(decodeInner(inner))) ? waitingOf(st, o.cut ? undefined : o.feature) : [];
+        entry.inner = bytesToHex(inner);
+        entry.breakKind = !!o.breakKind || room?.breakKind === true;
+        entry.sentAt = now;
         if (waits) entry.waited = true;
         if (o.ref !== undefined) entry.ref = o.ref;
-        st.out.push(entry);
+        const cell = waits ? null : await sealEntry(r, st, entry, now, true);
+        if (o.cut) for (const w of old) w.clear(); // the contact uses a cut past every gap; what waits before it says nothing any more
+        if (!place) {
+          st.nextSeq = (seq + ONE).toString();
+          st.out.push(entry);
+        }
         if (batch !== undefined) st.batches = [...(st.batches ?? []), batch].slice(-MAX_BATCHES_PER_ROW);
         pending.set(r.id, st);
-        if (blob) cells.push({ row: r.id, peer: o.peer, sealed: blob, seq: seq.toString() });
-        result.push({ peer: o.peer, seq });
+        if (cell) cells.push(cell);
+        result.push({ peer: o.peer, seq: at, ...(!o.cut && old.length > 0 ? { behind: true as const } : {}), ...(waits ? { waits: true as const } : {}) });
       } catch (e) {
         if (!tolerant) throw e;
         // Nothing of a row this call does not record may leave (a row already recorded for an earlier item keeps its cells).
@@ -1509,8 +1623,11 @@ export function createUpdateCarrier(deps: CarrierDeps): UpdateCarrier {
    * hour frees (never past BUDGET_WINDOW_MS). The send record is written BEFORE the upload: a failed upload over-counts, which only
    * makes bulk wait longer. Called outside the write chain: the record and the rows are written inside it, the upload runs between.
    */
-  async function deposit(cells: Cell[], now: number): Promise<{ peer: string; mailboxAck: boolean }[]> {
-    if (cells.length === 0) return [];
+  async function deposit(all: Cell[], now: number, onStayed?: (peer: string, seq: string) => void): Promise<{ peer: string; mailboxAck: boolean }[]> {
+    if (all.length === 0) return [];
+    // Markers and acks first (what follows is opened with them), then the cuts, then the rest as it came. A cut keeps its own last number.
+    const turn = (c: Cell) => (c.seq === undefined || c.seq === MARKER_SEQ ? 0 : c.rank === 0 ? 1 : 2);
+    const cells = [...all].sort((a, b) => turn(a) - turn(b));
     const go: Cell[] = [];
     const wait: Cell[] = [];
     /** Cells whose size the transport could not give: held a minute, not a refusal; an ack among them is owed again. */
@@ -1609,7 +1726,7 @@ export function createUpdateCarrier(deps: CarrierDeps): UpdateCarrier {
     };
     if (go.length > 0) {
       try {
-        replies = await deps.transport.depositBatch(go.map(({ peer, sealed }) => ({ peer, sealed })));
+        replies = await deps.transport.depositBatch(go.map(({ peer, sealed, rank }) => ({ peer, sealed, ...(rank === undefined ? {} : { rank }) })));
       } catch (e) {
         await oweAcksAgain(go.filter((c) => c.ack).map((c) => ({ c })));
         throw e;
@@ -1650,11 +1767,16 @@ export function createUpdateCarrier(deps: CarrierDeps): UpdateCarrier {
       const freesAt = full ? now + RETRY_MS : Math.max(oldest + BUDGET_WINDOW_MS, now + RETRY_MS); // a record in doubt is retried soon
       const touched = new Map<string, PeerState>();
       const acked = new Set<string>();
-      const track = async (c: Cell, apply: (e: OutEntry) => void) => {
+      /** `stayed`: no request went out for the cell. If that was its first leaving and nothing sealed it since, nobody can have it. */
+      const track = async (c: Cell, stayed: boolean, apply: (e: OutEntry) => void) => {
         if (c.seq === undefined) return;
         const st = touched.get(c.row) ?? (await getRow(c.row));
         const e = st?.out.find((x) => x.seq === c.seq);
         if (!st || !e) return;
+        if (stayed && c.first && e.lastDepositAt === c.first.stamp && e.inner === c.first.inner) {
+          e.waited = true;
+          onStayed?.(c.peer, c.seq);
+        }
         // Also set for a deferred cell that never left: it is only the base of the next try (resendDueOf).
         e.lastDepositAt = now;
         delete e.dueNow;
@@ -1662,7 +1784,7 @@ export function createUpdateCarrier(deps: CarrierDeps): UpdateCarrier {
         touched.set(c.row, st);
       };
       for (let i = 0; i < go.length; i++) {
-        await track(go[i], (e) => {
+        await track(go[i], replies[i]?.peer === go[i].peer && replies[i]?.neverLeft === true && !accepted(i), (e) => {
           e.mailboxAck = accepted(i);
           // The relay's hold time is a hint from outside: only a finite time is kept (anything else would make the row unwritable).
           const hold = replies[i]?.holdUntil;
@@ -1675,13 +1797,13 @@ export function createUpdateCarrier(deps: CarrierDeps): UpdateCarrier {
         });
       }
       for (const c of wait) {
-        await track(c, (e) => {
+        await track(c, true, (e) => {
           e.mailboxAck = false;
           e.holdUntil = freesAt; // waited for our own headroom: not a refusal, so the backoff doesn't grow
         });
       }
       for (const c of sizeless) {
-        await track(c, (e) => {
+        await track(c, true, (e) => {
           e.mailboxAck = false;
           e.holdUntil = now + RETRY_MS; // no size to count it at: tried again in a minute, not a refusal
         });
@@ -2409,8 +2531,7 @@ export function createUpdateCarrier(deps: CarrierDeps): UpdateCarrier {
       }
     }
     const resend = async (e: OutEntry) => {
-      if (e.waited) await stampAnew(r, e); // an update that waited leaves for the first time under this key
-      cells.push({ row: id, peer, sealed: e.marker ? await sealMarker(r, st) : await sealUpdate(r, st, hexToBytes(e.inner)), seq: e.seq });
+      cells.push(e.marker ? { row: id, peer, sealed: await sealMarker(r, st), seq: e.seq } : await sealEntry(r, st, e, now));
     };
     // Answers to candidates (counted when they were queued). A leaving set answers too: its key is all a contact restored onto it
     // holds. A waiting set sends nothing at all.
@@ -2525,7 +2646,7 @@ export function createUpdateCarrier(deps: CarrierDeps): UpdateCarrier {
       let accepted = new Set<string>();
       if (go.length > 0) {
         try {
-          const said = await deposit(go.map((c) => ({ row: '', peer: c.peer, sealed: hexToBytes(c.sealed) })), now);
+          const said = await deposit(go.map((c) => ({ row: '', peer: c.peer, sealed: hexToBytes(c.sealed), rank: 0 })), now);
           accepted = new Set(said.filter((s) => s.mailboxAck).map((s) => s.peer));
         } catch {
           // not uploaded: every one of them is tried again after its wait
@@ -2742,7 +2863,10 @@ export function createUpdateCarrier(deps: CarrierDeps): UpdateCarrier {
           // told, not asked
         }
         const firstPeers = new Set(first?.peers ?? []);
-        if (firstPeers.size === 0) await deposit(cells, now);
+        const stayed = (peer: string, seq: string) => {
+          for (const x of result) if (x.peer === peer && 'seq' in x && x.seq.toString() === seq) x.waits = true;
+        };
+        if (firstPeers.size === 0) await deposit(cells, now, stayed);
         else {
           // The named contacts' cells go in their own upload, before the rest, and what the mailbox said for them is reported at once.
           const head = cells.filter((c) => firstPeers.has(c.peer));
@@ -2750,7 +2874,7 @@ export function createUpdateCarrier(deps: CarrierDeps): UpdateCarrier {
           let failed: unknown;
           let threw = false;
           try {
-            said = await deposit(head, now);
+            said = await deposit(head, now, stayed);
           } catch (e) {
             threw = true;
             failed = e;
@@ -2761,7 +2885,7 @@ export function createUpdateCarrier(deps: CarrierDeps): UpdateCarrier {
           } catch {
             // told, not asked
           }
-          await deposit(cells.filter((c) => !firstPeers.has(c.peer)), now);
+          await deposit(cells.filter((c) => !firstPeers.has(c.peer)), now, stayed);
           if (threw) throw failed;
         }
         return result;

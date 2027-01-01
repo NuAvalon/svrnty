@@ -21,6 +21,7 @@ import { createKnowFill, type KnowFill } from './know-fill';
 import { createRunReports, type KnowReport, type RunReports } from './carrier-reports';
 import { NO_KNOW_PAIRS } from './know-pairs';
 import type { KnowPairsRead } from './peer-trust-chords';
+import { replaceableLineLetter } from './line-visibility/wire';
 import { KNOW_FEATURE, KNOW_FULL_FEATURE } from './know-wiring';
 
 type HostKnow = Pick<KnowFill, 'filler' | 'drop' | 'book'> & Partial<Pick<KnowFill, 'pairs'>>;
@@ -90,6 +91,7 @@ function makeParts(owner: string, transport: CarrierTransport, guard: CarrierGua
     // Know's letters die with their key set: after a new pair key the moved ones would apply an old table again (a hidden tie lit again);
     // the plan that sees the new key (keyMark) sends a whole table instead.
     diesWithSet: [KNOW_FEATURE, KNOW_FULL_FEATURE],
+    replaceable: replaceableLineLetter,
     keys: createCarrierKeys(createCarrierKeyPorts(owner)), // the plain list, which throws when it can't tell; never the fill's guarded one (no-keys-answer.test.ts)
     transport,
     store: stores.store,

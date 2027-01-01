@@ -1,5 +1,5 @@
 import { test, expect, type Page } from '@playwright/test';
-import { execFileSync } from 'node:child_process';
+import { bundleForPage } from './helpers/bundle-for-page';
 
 // The harness is injected with addScriptTag, which the page's script policy refuses, as it should.
 test.use({ bypassCSP: true });
@@ -19,7 +19,7 @@ const SENDER = 'ab'.repeat(32);
 const OTHER = 'cd'.repeat(32);
 
 const bundle = (file: string): string =>
-  execFileSync('node_modules/.bin/esbuild', [file, '--bundle', '--format=iife', '--platform=browser', '--alias:@=./src', '--external:circomlibjs'], { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 });
+  bundleForPage(file);
 
 const thread = (id: string, held = false) => ({ thread_id: id, kind: 'direct', participants: [], created_at: '2026-01-01T00:00:00.000Z', last_activity_at: '2026-01-02T00:00:00.000Z', retention: { expires_at: null }, ...(held ? { held: true } : {}) });
 const note = (id: string, threadId: string, over: Record<string, unknown> = {}) => ({

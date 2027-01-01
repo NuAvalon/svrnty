@@ -2,13 +2,13 @@ import { confirmRecovery } from '../fixtures/confirm-recovery';
 // Test helpers for a KEYED contact with the evidence the Trust tap reads, and the Verify sheet path, shared by the specs that need a real trusted or verified contact.
 // Everything here goes through the app's own screens and the store's own functions (see mutual-contact-harness.ts); nothing is written to the app from outside.
 import { expect, type Page } from '@playwright/test';
-import { execFileSync } from 'node:child_process';
 import { realCard, importCard } from './real-card';
+import { bundleForPage } from './bundle-for-page';
 
 export const PASS = 'e2e-passphrase-1234'; // the one genesis() below uses
 export const BEFORE_TRUST = 'Before you Trust them, make sure this key is theirs.';
 export const bundle = (file: string): string =>
-  execFileSync('node_modules/.bin/esbuild', [file, '--bundle', '--format=iife', '--platform=browser', '--alias:@=./src', '--external:circomlibjs'], { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 });
+  bundleForPage(file);
 
 /**
  * Open Verify on the node, tick the box on the other-channel path (the key is on the sheet; the box starts unchecked and Confirm waits for it), and close the saved sheet.

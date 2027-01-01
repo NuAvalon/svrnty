@@ -304,7 +304,7 @@ function sharing(people: string[] = [A, B]) {
   return { calls, filler };
 }
 
-test('every nudge drops the shared read FIRST and then runs as one event; a look and the repair are no events', async () => {
+test('every nudge drops the shared read FIRST and then runs as one event; without the walk\'s ports, a look and the repair are no events', async () => {
   for (const event of [{ kind: 'shown' }, { kind: 'linked', contact: A }, { kind: 'gone', contact: C }, { kind: 'held', contact: B }] as const) {
     const w = sharing();
     await w.filler.nudge(event);

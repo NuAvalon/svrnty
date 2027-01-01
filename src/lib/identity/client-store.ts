@@ -48,6 +48,8 @@ import { createKnowSessionStore, type KnowKV, type KnowSealer, type KnowRecord, 
 import { createSealedKnowTableStore, type KnowTableStore } from '../trust/know-table-store';
 import { KNOW_VIEWER_COUNT_FAMILY, createSealedKnowViewerStore, knowViewerCleanRow, knowViewerClearPass, knowViewerLeave, knowViewerPassStart, knowViewerRowKeys, knowViewerSendRows, type KnowViewerLeaveDeps, type KnowViewerSend, type KnowViewerStore } from '../trust/know-viewer-store';
 import type { KnowViewerRow } from '../trust/know-viewer-plan';
+import { KNOW_LAP_AAD, KNOW_LAP_FAMILY, KNOW_OWED_AAD, KNOW_OWED_FAMILY, knowInputOwner, lapBody, owedBody, parseLap, parseOwed, type KnowLap, type KnowOwed } from '../trust/know-owed';
+import { isKnowLive } from '../trust/know-live';
 import { blockedPersonIndex, derivedIdOfStoredRow, blocksByPrefixOnly, personIdsOfRow, rowBlocksPerson, unblockRowIds } from '../trust/admit-person';
 import { CLAIM_CAP, createGateClaimStore, ClaimSaltCorrupt, type ClaimDeps, type ClaimRows, type ClaimSalt, type GateClaimStore } from '../sync/gate-claim-store';
 import { createInboxQueue, queueSealedAs, queueStateKey, type InboxQueue, type QueuePorts } from '../sync/inbox-queue';
@@ -3714,7 +3716,7 @@ export async function _writeSecondSetsForTests(ownerFingerprint: string, list: S
   requireUnlockedBook();
   if (parseSecondSets(list) === null) throw new Error('not a valid second-set list');
   const snap = sealSnapshot();
-  await txPut('settings', { key: secondSetsSettingKey(ownerFingerprint), value: await sealSecondSets(ownerFingerprint, list, snap) }, { snap });
+  if (!(await sealedCommit(await openDB(), [epochExpectOf(snap)], [{ store: 'settings', value: { key: secondSetsSettingKey(ownerFingerprint), value: await sealSecondSets(ownerFingerprint, list, snap) } }]))) throw new Error('the second sets were not written');
 }
 
 export const readSecondSets = (ownerFingerprint: string): Promise<SealedRead<SecondSetEntry[]>> =>
@@ -7901,12 +7903,64 @@ export function commitIfUnchanged(db: IDBDatabase, expects: Expect[], ops: TxOp[
 async function sealedCommit(db: IDBDatabase, expects: Expect[], ops: TxOp[], onDisk = false, lost: Expect[] = []): Promise<boolean> {
   // The epoch compare rides in the compare set the caller built from its snapshot. None there = no snapshot carried = locked; a revoked one = refused before a transaction opens.
   // `lost`: a caller that must know which of its rows had moved hands in the list.
-  assertLive(expects.find(isEpochExpect)?.snap);
-  if (await commitIfUnchanged(db, expects, ops, lost, onDisk)) return true;
+  const snap = expects.find(isEpochExpect)?.snap;
+  assertLive(snap);
+  requireOldRowOfDeletes(expects, ops);
+  const owed = isKnowLive() ? await knowOwedOps(expects, ops, snap) : []; // sealed before the transaction opens
+  if (await commitIfUnchanged(db, expects, owed.length > 0 ? [...ops, ...owed] : ops, lost, onDisk)) return true;
   // The same transaction says WHICH compares failed: if the epoch row was one of them, this whole context is stale (a typed refusal, not a lost race to retry).
   if (lost.some((e) => e.store === 'settings' && e.key === KEY_EPOCH_KEY)) throw new KeyEpochMoved();
   return false;
 }
+
+/** A deleted contact row says whose it was only through the old row in the compare set: without it the mark below would go to nobody. A caller that forgets it fails here, with Know on or off. */
+function requireOldRowOfDeletes(expects: Expect[], ops: TxOp[]): void {
+  for (const op of ops) {
+    if (op.store === 'contacts' && 'delete' in op && !expects.some((e) => e.store === 'contacts' && e.key === op.delete)) throw new Error('a contact row is deleted only by a commit that compares it');
+  }
+}
+
+/** What a viewer's list takes from one contact row (know-fill.ts readRows): who, blocked, hidden or shown; and the keys, by which the identity list's DID is joined (no contact row holds a DID itself). */
+async function knowAnswerOf(stored: unknown): Promise<string> {
+  const c = await decryptContactIfNeeded(stored);
+  return JSON.stringify([c.fingerprint, !admitContact(c), readVisibility(c.metadata), c.public_key, c.pq_kem_public_key, c.pq_sig_public_key].map((v) => v ?? null));
+}
+
+/** Whether this write of the contacts store changes what a list takes from the row. Compared with the row the commit itself compares; none there, or one that doesn't open = yes. */
+async function knowAnswerMoves(expects: Expect[], op: TxOp): Promise<boolean> {
+  if ('delete' in op) return true;
+  const key = (op.value as { id?: unknown }).id;
+  const before = expects.find((e) => e.store === 'contacts' && e.key === key)?.expected;
+  if (!before) return true;
+  try { return (await knowAnswerOf(before)) !== (await knowAnswerOf(op.value)); } catch { return true; }
+}
+
+/**
+ * THE ONE PLACE that says "everybody is owed a Know run" (know-owed.ts): the marks this commit has to carry, one per owner it changes a list for. In the same
+ * transaction as the change, so neither can land without the other, and written blind: no act loses its commit, or is refused, because of the mark. The walk's
+ * own rows are of no input family, so clearing a mark never makes one.
+ */
+async function knowOwedOps(expects: Expect[], ops: TxOp[], snap: SessionSnapshot): Promise<TxOp[]> {
+  const owners = new Set<string>();
+  for (const op of ops) {
+    if (op.store === 'settings') {
+      const owner = knowInputOwner(String('delete' in op ? op.delete : (op.value as { key?: unknown }).key));
+      if (owner) owners.add(owner);
+    } else if (op.store === 'contacts') {
+      const key = 'delete' in op ? op.delete : (op.value as { id?: unknown }).id;
+      const row = 'delete' in op ? expects.find((e) => e.store === 'contacts' && e.key === key)?.expected : op.value;
+      const owner = (row as { owner_fingerprint?: unknown } | null | undefined)?.owner_fingerprint;
+      if (typeof owner === 'string' && owner && !owners.has(owner) && (await knowAnswerMoves(expects, op))) owners.add(owner);
+    }
+  }
+  return Promise.all([...owners].map(async (owner) => ({ store: 'settings', value: { key: KNOW_OWED_FAMILY + owner, value: await sealKnowOwed(owner, true, snap) } })));
+}
+
+/** Sealed by the Know sealer, under the commit's own snapshot. */
+function sealKnowOwed(owner: string, owed: boolean, snap: SessionSnapshot): Promise<string> {
+  return knowSessionSealer(owner, () => snap).seal(KNOW_OWED_AAD + owner, owedBody({ owed, mark: bytesToHex(crypto.getRandomValues(new Uint8Array(16))) }));
+}
+
 function plainCommit(db: IDBDatabase, expects: Expect[], ops: TxOp[]): Promise<boolean> {
   // The legacy removal can now include a sealed identity list.
   if (expects.some(isEpochExpect)) return sealedCommit(db, expects, ops);
@@ -11568,6 +11622,64 @@ export function createKnowTablePorts(ownerFingerprint: string): KnowTableStore {
   });
 }
 
+// ── the mark "everybody is owed a Know run" and the walk's place (know-owed.ts) ──────────────
+/** The two rows for one owner, for the filler's walk. `raw` is a stored value as read (null = no row): every write here is compared with one, so it loses to any act that marked meanwhile. */
+export interface KnowOwedPorts {
+  /** The mark's stored value, unopened: the same value as last time = nothing new. */
+  peek(): Promise<string | null>;
+  /** null = missing or not readable: owed, without a value. A locked session throws. */
+  open(raw: string | null): Promise<KnowOwed | null>;
+  /** Writes a fresh "owed" over `raw`: a missing or unreadable mark has no value a lap could be compared by. Returns what is stored now, or null when it lost. */
+  renew(raw: string | null): Promise<string | null>;
+  /** Writes "nothing owed" over `raw`. False = something marked meanwhile, and that mark stays. */
+  clear(raw: string): Promise<boolean>;
+  /** The walk's place; lap null = none, or not readable. */
+  readLap(): Promise<{ raw: string | null; lap: KnowLap | null }>;
+  /** Returns what is stored now, or null when `raw` is no longer there. */
+  writeLap(raw: string | null, lap: KnowLap): Promise<string | null>;
+}
+
+/** Build one per walk: its reads and writes share one pinned snapshot, so nothing is written after a lock or another unlock. know-fill.ts hands it to the filler. */
+export function createKnowOwedPorts(ownerFingerprint: string): KnowOwedPorts {
+  const snapshot = pinnedSnapshot();
+  const sealer = knowSessionSealer(ownerFingerprint, snapshot);
+  const owedKey = KNOW_OWED_FAMILY + ownerFingerprint;
+  const lapKey = KNOW_LAP_FAMILY + ownerFingerprint;
+  // A value that is no string is damage: handed on as text no seal opens, so it reads as "not readable" and the compare below refuses to write over it blind.
+  const read = async (key: string): Promise<string | null> => {
+    assertLive(snapshot());
+    const row = await txGet<{ key: string; value: unknown }>('settings', key);
+    return row ? (typeof row.value === 'string' ? row.value : '') : null;
+  };
+  const open = async <T>(aad: string, raw: string | null, parse: (v: unknown) => T | null): Promise<T | null> => {
+    if (raw === null) return null;
+    let out: T | null = null;
+    try { out = parse(await sealer.open(aad + ownerFingerprint, raw)); } catch { /* judged below: a lock throws there, never reads as a damaged row */ }
+    assertLive(snapshot());
+    return out;
+  };
+  const swap = async (key: string, raw: string | null, value: string): Promise<string | null> => {
+    const snap = snapshot();
+    assertLive(snap); // before the compare: an ended session is refused as that, never answered as a lost race
+    const before = (await txGet<{ key: string; value: unknown }>('settings', key)) ?? null;
+    const same = before === null ? raw === null : raw === (typeof before.value === 'string' ? before.value : '');
+    if (!same) return null;
+    const won = await sealedCommit(await openDB(), [{ store: 'settings', key, expected: before as StoredRow }, epochExpectOf(snap)], [{ store: 'settings', value: { key, value } }]);
+    return won ? value : null;
+  };
+  return {
+    peek: () => read(owedKey),
+    open: (raw) => open(KNOW_OWED_AAD, raw, parseOwed),
+    renew: async (raw) => swap(owedKey, raw, await sealKnowOwed(ownerFingerprint, true, snapshot())),
+    clear: async (raw) => (await swap(owedKey, raw, await sealKnowOwed(ownerFingerprint, false, snapshot()))) !== null,
+    async readLap() {
+      const raw = await read(lapKey);
+      return { raw, lap: await open(KNOW_LAP_AAD, raw, parseLap) };
+    },
+    writeLap: async (raw, lap) => swap(lapKey, raw, await sealer.seal(KNOW_LAP_AAD + ownerFingerprint, lapBody(lap))),
+  };
+}
+
 // ── the periodic check's stored time (know-filler.ts): one sealed row per owner ──────────────────────────────────────────────────────────────────────────────
 // Row `know_clock:<owner>`: the time in ms at which the last periodic round began. Sealed by the Know sealer under its own AAD (know-clock:<owner>). Like the Know
 // session rows it is in no held set, no export, no vault, no backup and no import: on a new phone a restore is a first run. Unlike them it is never reset: a row that
@@ -11849,13 +11961,15 @@ export function createIdentityHoldPorts(ownerFingerprint: string): { deps: HoldD
 /**
  * The stored rows that one Know event's shared read is worked out from, apart from the contact rows and the latch: the four that the key list and
  * "linked" are read from (pair keys, second sets, passes issued, passes held), the identity hold's index, which every write of a hold record
- * seals again, and the marker that says which key gives the row ids (a plain value: it can only appear or go). Their settings keys, in the order
+ * seals again, the marker that says which key gives the row ids (a plain value: it can only appear or go), and the identity list, which joins a
+ * contact with the DID the hold is asked by. Their settings keys, in the order
  * the stamp reads them.
  */
 export function knowSharedReadStampKeys(ownerFingerprint: string): string[] {
   return [
     pairKeysSettingKey(ownerFingerprint), secondSetsSettingKey(ownerFingerprint), gatePassesSettingKey(ownerFingerprint), gateOutboundSettingKey(ownerFingerprint),
-    holdIndexKey(ownerFingerprint), indexV2MarkerKey(ownerFingerprint),
+    holdIndexKey(ownerFingerprint), indexV2MarkerKey(ownerFingerprint), provenIdentitiesSettingKey(ownerFingerprint),
+    KNOW_OWED_FAMILY + ownerFingerprint,
   ];
 }
 

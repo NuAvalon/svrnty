@@ -7,7 +7,7 @@ import { RESTORE_MESSAGES } from '../src/lib/identity/restore-errors';
 import { SEALED_BOOK_MESSAGES } from '../src/lib/contacts/sealed-book-import';
 import { createCipheriv, pbkdf2Sync, randomBytes } from 'node:crypto';
 import { readFileSync } from 'node:fs';
-import { execFileSync } from 'node:child_process';
+import { bundleForPage } from './helpers/bundle-for-page';
 
 // The password-protected "Export Contacts" file (identity card menu) has to come back in. Before this change no screen read it: pasted into the contact
 // book's "Import Contacts from JSON" it ended at "No contacts found in that file.", because the file is a sealed envelope and the importer only reads plain JSON.
@@ -43,7 +43,7 @@ const book = (contacts: FileContact[]) => JSON.stringify({ contacts, exported_at
 // What the STORE holds for each contact, read through the app's own store code in a harness bundle. The plain export no longer carries a trust label, so the file cannot be the oracle for
 // "an import never takes trust from a file". The harness is injected with addScriptTag, which the page's script policy refuses, as it should: these contexts bypass it.
 const bundle = (file: string): string =>
-  execFileSync('node_modules/.bin/esbuild', [file, '--bundle', '--format=iife', '--platform=browser', '--alias:@=./src', '--external:circomlibjs'], { encoding: 'utf8', maxBuffer: 32 * 1024 * 1024 });
+  bundleForPage(file);
 type StoredTrust = { trust_level: string; trusted: boolean; owner_verify: boolean; verification: boolean; metadata_owner_verify: boolean };
 /** What a contact that no one has verified looks like in the store: not trusted by level, flag or any stamp. */
 const UNTRUSTED: StoredTrust = { trust_level: 'unverified', trusted: false, owner_verify: false, verification: false, metadata_owner_verify: false };
