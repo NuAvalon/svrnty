@@ -1,4 +1,4 @@
 {
-  "rule": "Counts of lines under src/components that read an error's own text (<caught variable>.message), per file, as the ratchet test counts them. The count only goes down: a new line fails the test, and a removed line fails it until this number is lowered in the same change (delete a path when it reaches 0). Counts only, never the text of a line.",
+  "rule": "Counts of lines under src/components and app/ that read an error's own text -- its .message, or the wider forms String(x), `${x}`, x + \"\", x.toString(), x.stack, x.cause, or the bare error handed to a state setter -- per file, as the ratchet test counts them. The count only goes down: a new line fails the test, and a removed line fails it until this number is lowered in the same change (delete a path when it reaches 0). Counts only, never the text of a line.",
   "counts": {}
 }
