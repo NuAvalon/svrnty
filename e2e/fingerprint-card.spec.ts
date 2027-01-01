@@ -56,7 +56,7 @@ test.describe('phone width (375px)', () => {
 
   test('the copy action puts exactly the plain lowercase hex on the clipboard', async ({ page, context, browserName }) => {
     test.skip(browserName !== 'chromium', 'clipboard permissions are a chromium path here');
-    await context.grantPermissions(['clipboard-read', 'clipboard-write'], { origin: 'http://localhost:3000' });
+    await context.grantPermissions(['clipboard-read', 'clipboard-write']);
     await openCard(page);
     await page.getByTestId('identity-card-copy-fingerprint').click();
     await expect(page.getByTestId('identity-card-copy-fingerprint')).toHaveText('Copied');
