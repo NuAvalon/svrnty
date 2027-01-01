@@ -55,11 +55,16 @@ export interface SovereignIdentityCardProps {
   extraActions?: (close: () => void) => ReactNode;
 }
 
-function formatKeyGroups(fp: string): string {
-  const hex = fp.replace(/[^0-9a-fA-F]/g, '').toLowerCase();
-  if (!hex) return '····';
+export function formatKeyGroups(fp: string): string {
+  const hex = fingerprintCopyText(fp);
+  if (!hex) return '----';
   const groups = hex.match(/.{1,4}/g) || [];
-  return groups.slice(0, 8).join('·');
+  return groups.join(' ');
+}
+
+/** What the copy action puts on the clipboard: the stored fingerprint as plain lowercase hex — every character, no separators, no cap. */
+export function fingerprintCopyText(fp: string): string {
+  return String(fp || '').replace(/[^0-9a-fA-F]/g, '').toLowerCase();
 }
 
 function maskSignal(value: string): string {
@@ -218,6 +223,17 @@ export function SovereignIdentityCard({
   extraActions,
 }: SovereignIdentityCardProps) {
   const [reviseNote, setReviseNote] = useState<string | null>(null);
+  const [fpCopied, setFpCopied] = useState(false);
+
+  const handleCopyFingerprint = async () => {
+    const text = fingerprintCopyText(fingerprint);
+    if (!text) return;
+    try {
+      await navigator.clipboard.writeText(text);
+      setFpCopied(true);
+      setTimeout(() => setFpCopied(false), 2000);
+    } catch { /* clipboard blocked — the fingerprint is still selectable */ }
+  };
   const [actionsOpen, setActionsOpen] = useState(false);
   const [saveCardOpen, setSaveCardOpen] = useState(false);
   const [saveCardLensId, setSaveCardLensId] = useState<string | undefined>(selectedLensId);
@@ -356,16 +372,37 @@ export function SovereignIdentityCard({
               </p>
             ) : null}
             <p
+              data-testid="identity-card-fingerprint"
               style={{
                 margin: '4px 0 0',
                 fontSize: 10,
                 color: E.dim,
                 fontFamily: E.fontMono,
                 letterSpacing: '0.03em',
+                wordBreak: 'break-word',
               }}
             >
               {formatKeyGroups(fingerprint)}
             </p>
+            <button
+              type="button"
+              data-testid="identity-card-copy-fingerprint"
+              onClick={handleCopyFingerprint}
+              style={{
+                margin: '4px 0 0',
+                padding: '2px 8px',
+                fontSize: 10,
+                display: 'block',
+                color: fpCopied ? E.accent : E.dim,
+                background: 'transparent',
+                border: `1px solid ${fpCopied ? E.accent : E.dim}`,
+                borderRadius: 8,
+                cursor: 'pointer',
+                fontFamily: E.fontSans,
+              }}
+            >
+              {fpCopied ? 'Copied' : 'Copy fingerprint'}
+            </button>
           </div>
         </div>
 
