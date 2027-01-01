@@ -338,19 +338,34 @@ function trustLayerChords(
 /** Two people who know each other, by person id (the full 64-hex fingerprint): one entry of createKnowTies().ties(). */
 export type KnowPair = readonly [string, string];
 
-/** Where the Know layer comes from. `live` is isKnowLinesLive(). Live with no pairs means NO Know chords, never disclosed_circle. */
+/** Where the Know layer comes from. `live` is isKnowLinesLive(). Live with no pairs means NO Know chords, never disclosed_circle.
+ *  No pairs is not "nobody knows anybody": only KnowPairsRead's state 'ok' says that, so such a sentence asks the read and never the number of pairs. */
 export interface KnowLayerSource {
   readonly live: boolean;
   readonly pairs: readonly KnowPair[];
 }
 
-/** What the app knows about the ties now: 'unreadable' covers a locked session and the time until they are rebuilt after unlock. */
-export type KnowPairsRead = { state: 'ok'; value: readonly KnowPair[] } | { state: 'unreadable' };
+/**
+ * What the app knows about the ties now. 'reading': they are being rebuilt after an unlock, and `value` has those found so far, so a missing one says nothing:
+ * only 'ok' may be read as "these two don't know each other". 'unreadable' covers a locked session and the time before the rebuilding begins.
+ */
+export type KnowPairsRead = { state: 'ok'; value: readonly KnowPair[] } | { state: 'reading'; value: readonly KnowPair[] } | { state: 'unreadable' };
 
-/** The only way callers build a source. Only an 'ok' read gives pairs, so nothing old is drawn in place of ties that can't be read. */
+/** What may be drawn from a read. Every state is named here, and a new one doesn't compile until it is: nothing is drawn for a state nobody thought of. */
+function drawablePairs(read: KnowPairsRead | undefined): readonly KnowPair[] {
+  if (!read) return [];
+  switch (read.state) {
+    case 'ok':
+    case 'reading': return read.value;
+    case 'unreadable': return [];
+    default: { const never: never = read; void never; return []; }
+  }
+}
+
+/** The only way callers build a source. Nothing old is drawn in place of ties that can't be read. */
 export function knowLayerSource(read?: KnowPairsRead): KnowLayerSource {
   const live = isKnowLinesLive();
-  return { live, pairs: live && read?.state === 'ok' ? read.value : [] };
+  return { live, pairs: live ? drawablePairs(read) : [] };
 }
 
 /**

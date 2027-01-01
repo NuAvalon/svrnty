@@ -33,6 +33,7 @@ import { knowLayerSource, linesWaitForMyChoice, witnessedPeerChords, type KnowPa
 import { isKnowLinesLive } from '@/lib/trust/know-lines-live';
 import { MAP_LINES_WAIT } from '@/components/contacts/visibility-switch-copy';
 import { graphKey, latticeChords, relaxGraphNodes, tagMembership } from '@/lib/trust/graph-forces';
+import { fadeDelay } from '@/lib/trust/map-fade';
 import { gateEdgeTransitiveSets, type HeldAffirmatives } from '@/lib/trust/held-affirmatives';
 import { isPiece2MutualBlockLive } from '@/lib/claim-gates';
 import { GalaxyGateMembrane, GATE_RESERVE_PX } from '@/components/GalaxyGateMembrane';
@@ -1033,8 +1034,9 @@ export function TrustMap({
           .tm-node.tm-enter { animation: tm-grow .72s cubic-bezier(.2,.8,.2,1) both; }
           .tm-node.tm-ignite { animation: tm-ignite 1.05s cubic-bezier(.16,1,.3,1) both; }
           .tm-ignite-halo { animation: tm-ignite-halo 1.05s ease-out both; pointer-events: none; }
-          .tm-edge, .tm-label, .tm-cluster { opacity: var(--tm-o, 1); animation: tm-fade .72s ease-out both; }
-          .tm-self { animation: tm-fade .55s ease-out both; }
+          /* backwards, never both: a fade that holds its end stays at work in the browser, and 1,200 of them stop the picture for half a second at each new line. */
+          .tm-edge, .tm-label, .tm-cluster { opacity: var(--tm-o, 1); animation: tm-fade .72s ease-out backwards; }
+          .tm-self { animation: tm-fade .55s ease-out backwards; }
           .tm-pending { animation: tm-pulse 1.8s ease-in-out infinite; }
           .tm-spoke-known { stroke-linecap: round; }
           .tm-spoke-verified { stroke-linecap: round; }
@@ -1116,7 +1118,7 @@ export function TrustMap({
                   strokeOpacity={0.28}
                   strokeWidth={0.9}
                   strokeDasharray="2 3"
-                  style={{ ['--tm-o' as string]: 0.9, animationDelay: `${0.05 + i * 0.02}s` }}
+                  style={{ ['--tm-o' as string]: 0.9, animationDelay: fadeDelay(i, 0.05) }}
                 >
                   <title>{`Group · ${ch.tag}`}</title>
                 </line>
@@ -1166,7 +1168,7 @@ export function TrustMap({
                   ? 'tm-edge tm-spoke-verified'
                   : 'tm-edge tm-spoke-known';
               const line = centerLinePaint(visual);
-              const delay = { ['--tm-o' as string]: LINE_SETTLED, animationDelay: `${0.08 + i * 0.02}s` };
+              const delay = { ['--tm-o' as string]: LINE_SETTLED, animationDelay: fadeDelay(i, 0.08) };
               return (
                 <g key={`e-${n.id}`}>
                   {visual.spokeGlow && (
@@ -1179,7 +1181,7 @@ export function TrustMap({
                       stroke={visual.haloStroke || visual.spokeStroke}
                       strokeOpacity={0.28}
                       strokeWidth={5.5}
-                      style={{ ['--tm-o' as string]: 0.85, animationDelay: `${0.08 + i * 0.02}s` }}
+                      style={{ ['--tm-o' as string]: 0.85, animationDelay: fadeDelay(i, 0.08) }}
                     />
                   )}
                   {visual.spokeStyle === 'dual-thin'
@@ -1243,7 +1245,7 @@ export function TrustMap({
                       stroke="#fff8ee"
                       strokeOpacity={0.22}
                       strokeWidth={4.4}
-                      style={{ ['--tm-o' as string]: 0.85, animationDelay: `${0.08 + i * 0.02}s` }}
+                      style={{ ['--tm-o' as string]: 0.85, animationDelay: fadeDelay(i, 0.08) }}
                     />
                   ) : null}
                   <line
@@ -1257,7 +1259,7 @@ export function TrustMap({
                     stroke={trust ? '#fff6e8' : KNOW_LINE.stroke}
                     strokeOpacity={trust ? 0.92 : KNOW_LINE.opacity}
                     strokeWidth={trust ? 2.05 : KNOW_LINE.width}
-                    style={{ ['--tm-o' as string]: LINE_SETTLED, animationDelay: `${0.08 + i * 0.02}s` }}
+                    style={{ ['--tm-o' as string]: LINE_SETTLED, animationDelay: fadeDelay(i, 0.08) }}
                   >
                     <title>
                       {trust ? TRUST_RECIPE_COPY.peerTrustChord : TRUST_RECIPE_COPY.peerKnowChord}
@@ -1927,7 +1929,7 @@ function ContactNode({
       data-graph-node={node.id}
       style={{
         ['--tm-o' as string]: searchDim ? 0.22 : node.opacity,
-        animationDelay: `${index * 0.025}s`,
+        animationDelay: fadeDelay(index, 0, 0.025),
         cursor: 'pointer',
       }}
       onClick={(e) => {
