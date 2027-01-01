@@ -18,7 +18,9 @@ test('neither file reads an error\'s own text on any line', () => {
 });
 
 test('Ceremony: a refused key shows the frozen share line, everything else the existing generic sentence', () => {
-  assert.ok(ceremony.includes("ceremony.fail(keyRefusalLine(err, 'share') ?? 'Could not create the handshake link.');"));
+  assert.ok(ceremony.includes("keyRefusalLine(err, 'share') ?? 'Could not create the handshake link.'"));
+  assert.ok(ceremony.includes('err instanceof ContactInputError'), 'the typed input refusal shows its existing sentence');
+  assert.ok(ceremony.includes("throw new ContactInputError('share-no-key')"), 'a locked session is refused typed');
   assert.ok(/console\.error\([^)]*errorTag\(err\)\)/.test(ceremony), 'the log carries the tag only, never the message');
 });
 

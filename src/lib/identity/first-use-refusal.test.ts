@@ -209,7 +209,9 @@ test('A RACE, REAL STORE: the session locks while an invite is being built (plai
 
 test('PIN Ceremony: the store\'s internal sentence for a refused key never reaches the screen, and no error\'s own text does either', () => {
   const f = src('components/Ceremony.tsx');
-  assert.equal(f.split("ceremony.fail(keyRefusalLine(err, 'share') ?? 'Could not create the handshake link.');").length - 1, 1, 'a refused key shows its frozen share line; every other failure the generic sentence');
+  assert.ok(f.includes("err instanceof ContactInputError"), 'the typed input refusal shows its existing sentence');
+  assert.ok(f.includes("keyRefusalLine(err, 'share') ?? 'Could not create the handshake link.'"), 'a refused key shows its frozen share line; every other failure the generic sentence');
+  assert.ok(f.includes("throw new ContactInputError('share-no-key')"), 'a locked session is refused typed, as on the other share surfaces');
   assert.ok(!/err[?!]?\.message/.test(f), 'an error\'s own text never reaches the ceremony screen');
 });
 
