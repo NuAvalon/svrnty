@@ -27,7 +27,8 @@ import { SimpleQRCode } from '@/components/SimpleQRCode';
 import { ShardGiveDialog } from '@/components/ShardGiveDialog';
 import { TrustMap } from '@/components/TrustMap';
 import { useCeremony } from '@/lib/ceremony/useCeremony';
-import { isKeyRecordDoesNotBind, isKeyRecordNotYetCheckable } from '@/lib/identity/key-epoch-copy';
+import { keyRefusalLine } from '@/lib/identity/key-epoch-copy';
+import { errorTag } from '@/lib/error-tag';
 import { stepLabel, CEREMONY_STEP_ORDER, type CeremonyStepId } from '@/lib/ceremony/machine';
 import type { TrustEdge } from '@/lib/trust/types';
 import { solarEmber as E } from '@/components/recovery/solar-ember';
@@ -86,7 +87,8 @@ export function Ceremony({ identity, contacts = [], onClose }: CeremonyProps) {
     } catch (err: any) {
       relayStartedRef.current = false; // allow retry
       // the store's own sentence for a refused key is internal text and never reaches a screen
-      ceremony.fail((!isKeyRecordDoesNotBind(err) && !isKeyRecordNotYetCheckable(err) && err?.message) || 'Could not create the handshake link.');
+      console.error('ceremony handshake failed:', errorTag(err));
+      ceremony.fail(keyRefusalLine(err, 'share') ?? 'Could not create the handshake link.');
     } finally {
       setCreatingRelay(false);
     }

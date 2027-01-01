@@ -207,9 +207,10 @@ test('A RACE, REAL STORE: the session locks while an invite is being built (plai
   assert.equal(await store.readKeyIntegrityFlag(a.fingerprint), null);
 });
 
-test('PIN Ceremony: the store\'s internal sentence for a refused key never reaches the screen', () => {
+test('PIN Ceremony: the store\'s internal sentence for a refused key never reaches the screen, and no error\'s own text does either', () => {
   const f = src('components/Ceremony.tsx');
-  assert.equal(f.split("ceremony.fail((!isKeyRecordDoesNotBind(err) && !isKeyRecordNotYetCheckable(err) && err?.message) || 'Could not create the handshake link.');").length - 1, 1);
+  assert.equal(f.split("ceremony.fail(keyRefusalLine(err, 'share') ?? 'Could not create the handshake link.');").length - 1, 1, 'a refused key shows its frozen share line; every other failure the generic sentence');
+  assert.ok(!/err[?!]?\.message/.test(f), 'an error\'s own text never reaches the ceremony screen');
 });
 
 test('PIN redeeming an access key: any fault is said on the screen, never an unhandled rejection', () => {

@@ -25,6 +25,7 @@ import {
 import { Input } from '@/components/ui/input';
 import { ChevronDown, LogOut, RefreshCw, Trash2 } from 'lucide-react';
 import { solarEmber as E } from '@/components/recovery/solar-ember';
+import { errorTag } from '@/lib/error-tag';
 import {
   checkPassphraseFor,
   clearAll,
@@ -100,7 +101,8 @@ export function SessionAccountMenu({
       onLocked();
       if (typeof window !== 'undefined') window.location.reload();
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Could not delete local copy');
+      console.error('delete local copy failed:', errorTag(err));
+      setError('Could not delete local copy');
     } finally {
       setBusy(false);
     }
