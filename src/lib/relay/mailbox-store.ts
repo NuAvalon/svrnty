@@ -51,6 +51,9 @@ function db(): DatabaseSync {
     mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
   }
   const d = new DatabaseSync(path);
+  // At an overlapping restart another process can hold the write lock while this one opens: wait up to 2 s for it,
+  // as grow-store.ts does, instead of failing the first request with "database is locked".
+  d.exec('PRAGMA busy_timeout = 2000;');
   // Durability + concurrent-reader posture; autocheckpoint folds the WAL back periodically.
   d.exec('PRAGMA journal_mode = WAL;');
   d.exec('PRAGMA synchronous = NORMAL;');
@@ -154,7 +157,12 @@ let logHoldsDeleted = false;
 
 /** False if a reader held the log, so that it could not be emptied now. */
 function emptyLog(d: DatabaseSync): boolean {
-  return (d.prepare('PRAGMA wal_checkpoint(TRUNCATE)').get() as { busy: number }).busy === 0;
+  d.exec('PRAGMA busy_timeout = 0;'); // never wait here: every request stands behind this on the one thread, and the next step tries again
+  try {
+    return (d.prepare('PRAGMA wal_checkpoint(TRUNCATE)').get() as { busy: number }).busy === 0;
+  } finally {
+    d.exec('PRAGMA busy_timeout = 2000;');
+  }
 }
 
 /** One clean-up step: remove what has expired, then empty the log if anything was deleted since the last time, by this step or by an ack.
