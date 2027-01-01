@@ -27,7 +27,9 @@ import { SimpleQRCode } from '@/components/SimpleQRCode';
 import { ShardGiveDialog } from '@/components/ShardGiveDialog';
 import { TrustMap } from '@/components/TrustMap';
 import { useCeremony } from '@/lib/ceremony/useCeremony';
-import { isKeyRecordDoesNotBind, isKeyRecordNotYetCheckable } from '@/lib/identity/key-epoch-copy';
+import { keyRefusalLine } from '@/lib/identity/key-epoch-copy';
+import { errorTag } from '@/lib/error-tag';
+import { ContactInputError, CONTACT_INPUT_MESSAGES } from '@/components/contact-management-copy';
 import { stepLabel, CEREMONY_STEP_ORDER, type CeremonyStepId } from '@/lib/ceremony/machine';
 import type { TrustEdge } from '@/lib/trust/types';
 import { solarEmber as E } from '@/components/recovery/solar-ember';
@@ -69,7 +71,7 @@ export function Ceremony({ identity, contacts = [], onClose }: CeremonyProps) {
   // key ⇒ the session must be unlocked; buildOwnCard carries pq from identity.post_quantum.
   const buildCardPackage = useCallback(async () => {
     const signed = await buildOwnCard(identity);
-    if (!signed) throw new Error('Unlock your identity first to share a signed card.');
+    if (!signed) throw new ContactInputError('share-no-key');
     return JSON.stringify(signed);
   }, [identity]);
 
@@ -86,7 +88,12 @@ export function Ceremony({ identity, contacts = [], onClose }: CeremonyProps) {
     } catch (err: any) {
       relayStartedRef.current = false; // allow retry
       // the store's own sentence for a refused key is internal text and never reaches a screen
-      ceremony.fail((!isKeyRecordDoesNotBind(err) && !isKeyRecordNotYetCheckable(err) && err?.message) || 'Could not create the handshake link.');
+      console.error('ceremony handshake failed:', errorTag(err));
+      ceremony.fail(
+        err instanceof ContactInputError
+          ? CONTACT_INPUT_MESSAGES[err.code]
+          : keyRefusalLine(err, 'share') ?? 'Could not create the handshake link.'
+      );
     } finally {
       setCreatingRelay(false);
     }
