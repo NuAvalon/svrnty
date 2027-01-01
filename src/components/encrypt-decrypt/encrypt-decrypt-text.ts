@@ -26,5 +26,5 @@ export function formatFingerprintGroups(fp: string): string {
     .replace(/[^0-9a-f]/g, '')
     .slice(0, ENCDEC_BOUNDS.fingerprintDisplay);
   if (!hex) return '————';
-  return (hex.match(/.{1,4}/g) || []).join('·');
+  return (hex.match(/.{1,4}/g) || []).join(' ');
 }
