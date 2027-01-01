@@ -5,11 +5,13 @@ export interface CarrierOutgoing {
   breakKind?: boolean;
   /** An update that ends the pair: the carrier sends it past a gap, and the receiver hands it over whatever its break counter. */
   cut?: boolean;
+  /** Says everything anew: takes the place of what still waits for this contact and never left. */
+  replaces?: boolean;
   body: Uint8Array;
 }
 
 /** One answer per item of sendEach, in order (the carrier's SendOutcome): numbered, already recorded, or skipped and why. */
-export type SendOutcome = { peer: string; seq: bigint } | { peer: string; recorded: true } | { peer: string; skipped: string };
+export type SendOutcome = { peer: string; seq: bigint; behind?: true; waits?: true } | { peer: string; recorded: true } | { peer: string; skipped: string };
 
 export interface CarrierIncoming {
   peer: string;
@@ -94,8 +96,6 @@ export interface PublisherPersistedState {
   cutOwed?: string[];
   /** A change that came in is stored, but the publish it calls for has not gone through yet. Missing reads as false. */
   publishOwed?: boolean;
-  /** When that publish may go (ms): when a partner past the ceiling has their next one free. Missing or 0 reads as at once. */
-  publishOwedFrom?: number;
   /** Bond partners who have not been told this phone's present epoch yet. Missing reads as none. */
   epochUntold?: string[];
 }
