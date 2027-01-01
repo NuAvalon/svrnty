@@ -17,6 +17,7 @@ import {
 } from '@/lib/crypto/recovery';
 import {
   storeIdentity,
+  storeOwnDocument, type FirstDocument,
   renewInstall,
   assertRestoreKeepsOwnerDomain,
   markDeliveryRestored,
@@ -142,9 +143,13 @@ export interface PendingIdentity {
   state: 'pending' | 'committing' | 'closed';
 }
 
+// Keep the prepared document off the importable identity and the returned vault.
+const preparedDocuments = new WeakMap<Uint8Array, FirstDocument>();
+
 function wipe(pending: PendingIdentity) {
   pending.masterSecret.fill(0);
   pending.keyBytes.fill(0);
+  preparedDocuments.delete(pending.keyBytes);
   pending.seedPhrase = '';
   pending.state = 'closed';
 }
@@ -189,7 +194,7 @@ export class BrowserIdentity {
     const activeAtStart = await getActiveFingerprint();
     const masterSecret = generateMasterSecret();
     try {
-      const { publicKey, privateKey, passphrase, fingerprint, pq, keyBundle } = await seedGenesis(masterSecret);
+      const { publicKey, privateKey, passphrase, fingerprint, pq, keyBundle, first, firstKeys } = await seedGenesis(masterSecret);
       // The typed name and email travel inside the encrypted bundle, so a restore from the words and the file gives them back.
       keyBundle.display_name = name;
       keyBundle.display_email = email;
@@ -229,11 +234,14 @@ export class BrowserIdentity {
       const next_authority_commitment = deriveNextAuthorityCommitment(masterSecret, 1);
       identity.next_authority_commitment = next_authority_commitment;
       identity.durable = { fingerprint, epoch: 0, next_authority_commitment };
+      const positions = confirmationPositions(seedPhrase.split(' ').length);
+      const keyBytes = new TextEncoder().encode(JSON.stringify({ privateKey, passphrase, pq }));
+      preparedDocuments.set(keyBytes, { first, firstKeys });
       return {
         activeAtStart, saved: 'no',
         identity, fingerprint, seedPhrase, shards, vault, masterSecret, state: 'pending',
-        positions: confirmationPositions(seedPhrase.split(' ').length),
-        keyBytes: new TextEncoder().encode(JSON.stringify({ privateKey, passphrase, pq })),
+        positions,
+        keyBytes,
       };
     } catch (error) {
       masterSecret.fill(0);
@@ -252,6 +260,8 @@ export class BrowserIdentity {
     pending.state = 'committing';
     try {
       const { identity, fingerprint, seedPhrase, shards, vault, masterSecret } = pending;
+      const document = preparedDocuments.get(pending.keyBytes);
+      if (!document) throw new Error('Missing prepared document');
       const { privateKey, passphrase, pq }: GenesisKeys = JSON.parse(new TextDecoder().decode(pending.keyBytes));
       // Serialize concurrent sign-ups across tabs where Web Locks are available.
       // Read inside the lock so a waiting tab sees the previous commit.
@@ -267,6 +277,7 @@ export class BrowserIdentity {
         identity.device_mailbox = await initDeviceMailboxAtGenesis(fingerprint, masterSecret);
         await storeVault(fingerprint, vault);
         await renewInstall(fingerprint);
+        await storeOwnDocument(fingerprint, document);
         await storeIdentity(fingerprint, identity);
         await setActiveFingerprint(fingerprint);
         pending.saved = 'open';
