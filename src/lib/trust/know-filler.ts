@@ -16,7 +16,8 @@
 //  - An event (one nudge and every viewer it runs) may share one read of the book and of the contacts' key sets, when the one who
 //    builds this hands it `shared`. EVERY nudge drops that shared read before it does anything else, so no plan after a change takes
 //    an answer from before it. 'held' is the event of the identity hold: whoever writes a hold record for a contact, or clears one,
-//    nudges with it, and every viewer is planned again. A look and the unlock repair are no events: each plan reads for itself.
+//    nudges with it, and every viewer is planned again. A look's marked retries are no event: each plan reads for itself.
+//    The walk is one event: its plans share one read.
 //    The two-week round inside them is one event of its own.
 //  - A viewer whose run ends with a letter still waiting, WHATEVER the reason (its round limit, a send that was refused or failed, a
 //    throw of any kind), is marked. A look runs only the marked viewers, so a look with nothing marked reads no stored row. The wait
@@ -25,6 +26,12 @@
 //  - The unlock repair walks the book once, in slices with a pause between them, one contact at a time and with no lock held, so a
 //    message can be handled while it is in the middle. For each: the row is opened (the wiring reads the latch after), an ASK goes
 //    if the row is empty, and the viewer is run, which also sends what a stop left behind.
+//  - THE WALK (when the one who builds this hands it `owed`): the unlock repair, a nudge's run over everybody and the look are ONE
+//    walk over a stored mark that says everybody is owed a run. An unlock renews the mark; the viewers with a letter waiting run
+//    first, each by a normal run (plan, then send), never by sending the old letters as they are. The walk then goes on from the
+//    stored place, one viewer at a time, and stores the place after each. A viewer whose run threw is kept in the stored lap and run
+//    again before the mark is cleared; a lap that failed waits a minute before the next walk. The mark is cleared only with the value
+//    the walk itself renewed or opened, so a change written while it ran keeps the mark. One walk runs at a time.
 //
 //  - THE PERIODIC CHECK (when the one who builds this hands it `digest`): one stored time per owner. At the unlock repair's end,
 //    and at a look once KNOW_DIGEST_ROUND_GAP_MS has passed since that time, a round asks each viewer whether one of its instants
@@ -44,6 +51,7 @@
 // carrier takes them.
 
 import type { CarrierIncoming, CarrierKeySets } from '@/lib/carrier/update-carrier';
+import type { KnowLap, KnowOwed } from './know-owed';
 import type { KnowPairs } from './know-pairs';
 import type { KnowDigestWindow, KnowReceiver, KnowSender } from './know-wiring';
 
@@ -51,6 +59,9 @@ import type { KnowDigestWindow, KnowReceiver, KnowSender } from './know-wiring';
 export const KNOW_FILLER_MAX_WAIT_LOOKS = 36;
 /** Contacts handled between two pauses of the unlock repair. */
 export const KNOW_FILLER_REPAIR_SLICE = 8;
+/** A walk that ended with somebody not done waits this long before a look walks again, doubling up to the cap (in memory only). */
+export const KNOW_WALK_WAIT_MS = 60 * 1000;
+export const KNOW_WALK_MAX_WAIT_MS = 60 * 60 * 1000;
 /** A look starts a periodic-check round at most this often. */
 export const KNOW_DIGEST_ROUND_GAP_MS = 24 * 60 * 60 * 1000;
 
@@ -107,6 +118,17 @@ export interface KnowSharedRead {
   drop(): void;
 }
 
+/** The stored mark "everybody is owed a run" and the walk's place, one set per walk (createKnowOwedPorts). Every write is compared
+ *  with a value read before, so it loses to any act that marked meanwhile. */
+export interface KnowWalkPorts {
+  peek(): Promise<string | null>;
+  open(raw: string | null): Promise<KnowOwed | null>;
+  renew(raw: string | null): Promise<string | null>;
+  clear(raw: string): Promise<boolean>;
+  readLap(): Promise<{ raw: string | null; lap: KnowLap | null }>;
+  writeLap(raw: string | null, lap: KnowLap): Promise<string | null>;
+}
+
 export interface KnowFillerDeps {
   sender: Pick<KnowSender, 'run'> & Partial<Pick<KnowSender, 'digestDue'>>;
   receiver: Pick<KnowReceiver, 'openKnowRow' | 'forgetKnowPeer' | 'askForEmptyKnowRows'>;
@@ -122,11 +144,18 @@ export interface KnowFillerDeps {
   forgetRow(viewer: string): Promise<void>;
   /** Yields between two slices of the unlock repair. */
   pause(): Promise<void>;
-  /** The shared read of one event. EVERY nudge drops it before anything else, then runs as one event. A look and the repair are no events; their two-week round is one. */
+  /** The shared read of one event. EVERY nudge drops it before anything else, then runs as one event. A look's marked retries are no event; the walk and the two-week round are one each. */
   shared?: KnowSharedRead;
   /** The periodic check: its one stored time for this owner (read throws when it can't be read), the time now, and the session's
    *  identity (a round that sees it change stops). One object, each part required: left out, no periodic check. */
   digest?: { clock: { read(): Promise<number | null>; write(at: number): Promise<void> }; now(): number; session(): unknown };
+  /** The walk's rows, one set per walk. Given, the unlock repair, a nudge's run over everybody and the look are ONE walk over the
+   *  stored mark; left out, today's runs over everybody. */
+  owed?: () => KnowWalkPorts;
+  /** Viewers with a letter waiting: at an unlock they run first, each by a normal run (plan, then send). */
+  waiting?: (viewers: string[]) => Promise<string[]>;
+  /** The time, for the walk's wait after a failed lap. Default Date.now. */
+  now?: () => number;
 }
 
 export interface KnowFiller {
@@ -236,6 +265,147 @@ export function createKnowFiller(d: KnowFillerDeps): KnowFiller {
   /** Still the session this loop began in: unlocked, and no lock and unlock under it (when the fill gave a session). */
   const sameSession = (s: unknown): boolean => d.unlocked() && (!g || g.session() === s);
 
+  /** One walk at a time: a look, a nudge or an unlock during a walk joins it, and it goes round once more. */
+  let walking: Promise<void> | null = null;
+  let again = false;
+  /** An unlock's lap, asked for until that lap is STORED: a walk that fails before it, or a session that ends, leaves it asked for. */
+  let unlockOwed = false;
+  /** An unlock or a nudge has come since the last walk began: that one walk doesn't wait. */
+  let fresh = false;
+  /** The mark's stored bytes at the last look that opened it: the same bytes again = nothing new. */
+  let lastSeen: string | null | undefined;
+  /** The last lap ended with a viewer not done: the mark stays owed although its bytes did not change. */
+  let owedInMemory = false;
+  /** A nudge asks for a whole lap, whether or not its cause wrote a mark: until that lap is stored, as above. */
+  let wanted = false;
+  /** Who had their row opened and their ASK since the last unlock; null before the first unlock. */
+  let asked: Set<string> | null = null;
+  /** After a lap with somebody not done: a look walks again only after this, unless the mark's bytes changed or an unlock came. */
+  let waitMs = 0;
+  let waitUntil = 0;
+  const nowMs = (): number => (d.now ?? Date.now)();
+
+  const failed = (): void => {
+    waitMs = waitMs === 0 ? KNOW_WALK_WAIT_MS : Math.min(waitMs * 2, KNOW_WALK_MAX_WAIT_MS);
+    waitUntil = nowMs() + waitMs;
+  };
+
+  function walk(fromUnlock: boolean): Promise<void> {
+    if (fromUnlock) unlockOwed = fresh = true;
+    if (walking) {
+      again = true;
+      return walking;
+    }
+    walking = (async () => {
+      try {
+        do {
+          again = false;
+          const s = g?.session();
+          try { await walkOnce(); } catch (e) {
+            // A lock in the middle: the rows refuse to be written. Not an error of the act that began the walk: the unlock goes on with it.
+            if (sameSession(s)) {
+              failed(); // the book or a row can't be read: the looks wait as after a lap with somebody not done
+              throw e;
+            }
+            owedInMemory = true;
+            if (!again || !unlockOwed) break; // an unlock came under the walk: its own lap begins now
+          }
+        } while (again && d.unlocked());
+      } finally {
+        walking = null;
+      }
+    })();
+    return walking;
+  }
+
+  /** One viewer of a lap: done = ran, nothing waits. After an unlock their row is opened and asked first, once. */
+  async function step(viewer: string): Promise<boolean> {
+    if (asked && !asked.has(viewer)) {
+      let row: 'open' | 'latched';
+      try { row = await d.receiver.openKnowRow(viewer); } catch { return false; } // not run: counts like a throw
+      asked.add(viewer);
+      if (row !== 'open') return true; // latched: never run, counts as done
+      try { await d.receiver.askForEmptyKnowRows([viewer]); } catch { /* the empty row stays the sign that a table is owed */ }
+    }
+    return (await runOne(viewer, true)) && !marks.has(viewer);
+  }
+
+  async function walkOnce(): Promise<void> {
+    const p = d.owed?.();
+    if (!p) return;
+    const s = g?.session();
+    // The mark is read first, before the shared read is dropped and the book is read.
+    const whole = unlockOwed || wanted; // a new lap, never the rest of an old one
+    if (whole) owedInMemory = true;
+    if (fresh) { fresh = false; waitMs = 0; }
+    let raw = await p.peek();
+    if (raw === lastSeen && !owedInMemory) return;
+    if (raw === lastSeen && waitMs > 0 && nowMs() < waitUntil) return; // a failed lap waits; a new mark ends the wait
+    let o = await p.open(raw);
+    if (unlockOwed || o === null) {
+      // Every unlock begins a new lap (and a missing or unreadable mark gets a value a lap can be compared by). A renew that
+      // loses met an act that marked meanwhile: that value is just as fresh, so the walk goes on with it.
+      for (;;) {
+        const r = await p.renew(raw);
+        if (r !== null) { raw = r; break; }
+        if (!sameSession(s)) return;
+        raw = await p.peek();
+        const seen = await p.open(raw);
+        if (seen?.owed) break;
+      }
+      o = await p.open(raw);
+      if (o === null) return;
+    }
+    lastSeen = raw;
+    if (!o.owed && !owedInMemory) return;
+    owedInMemory = true; // until this lap has ended clean: a book that can't be read, or a lost write, must not read as "nothing new"
+    const opened = raw;
+    if (opened === null) return; // an owed mark always has a stored value; a missing one was renewed above
+    const mark = o.mark;
+    let { raw: lr, lap } = await p.readLap();
+    if (whole || !lap || lap.mark !== mark) {
+      const place = lap ? lap.last : '';
+      lap = { mark, start: place, last: place };
+      lr = await p.writeLap(lr, lap);
+      if (lr === null) return;
+      unlockOwed = wanted = false; // stored: this lap reads the book after everything that asked for it
+    }
+    d.shared?.drop();
+    const pass = async (): Promise<boolean | null> => {
+      let l = lap as KnowLap;
+      const viewers = [...(await d.viewers())].sort();
+      // Sorted order from the first id after the place, round to the lap's start: the start itself runs again (it was done
+      // under the old mark); a start that left the book ends the lap where it stood. start = last = a whole round.
+      const key = (v: string): [number, string] => [v > l.last ? 0 : 1, v];
+      const before = (a: [number, string], b: [number, string]): boolean => a[0] < b[0] || (a[0] === b[0] && a[1] <= b[1]);
+      const end = key(l.start);
+      const todo = viewers.filter((v) => l.start === l.last || before(key(v), end)).sort((a, b) => (before(key(a), key(b)) ? -1 : 1));
+      let clean = true;
+      for (let i = 0; i < todo.length; i++) {
+        if (i > 0 && i % KNOW_FILLER_REPAIR_SLICE === 0) await d.pause();
+        if (!sameSession(s)) return null;
+        const viewer = todo[i];
+        // A viewer not done doesn't stop the walk: the lap begins again at them, so it must come round past them again.
+        if (await step(viewer)) l = { ...l, last: viewer };
+        else { l = { ...l, start: viewer, last: viewer }; clean = false; }
+        lr = await p.writeLap(lr, l);
+        if (lr === null) return null;
+      }
+      return clean;
+    };
+    const clean = await (d.shared ? d.shared.event(pass) : pass());
+    if (clean === null) { owedInMemory = true; return; } // stopped: the place survives, the next look goes on (short visits add up)
+    if (!clean) {
+      owedInMemory = true;
+      failed();
+      return;
+    }
+    owedInMemory = false;
+    waitMs = 0;
+    // Only the value this walk opened: a newer mark stands, and the clear loses to it: one more lap.
+    if (!(await p.clear(opened))) again = true;
+  }
+
   async function runAll(except: string | null): Promise<void> {
     const s = g?.session();
     for (const viewer of await d.viewers()) {
@@ -252,7 +422,8 @@ export function createKnowFiller(d: KnowFillerDeps): KnowFiller {
       marks.delete(event.contact);
       await d.forgetRow(event.contact);
       await d.receiver.forgetKnowPeer(event.contact);
-      await runAll(event.contact);
+      if (d.owed) wanted = fresh = true;
+      await (d.owed ? walk(false) : runAll(event.contact));
       return;
     }
     if (event.kind === 'linked') {
@@ -262,7 +433,8 @@ export function createKnowFiller(d: KnowFillerDeps): KnowFiller {
       }
     }
     // 'shown' and 'held' change nothing here themselves: every viewer is planned again from what is stored now.
-    await runAll(null);
+    if (d.owed) wanted = fresh = true;
+    await (d.owed ? walk(false) : runAll(null));
   }
 
   return {
@@ -282,13 +454,15 @@ export function createKnowFiller(d: KnowFillerDeps): KnowFiller {
         if (!sameSession(s)) return;
       }
       await round();
-      if (marks.size === 0 || !sameSession(s)) return;
+      if (!sameSession(s)) return;
+      // The marked viewers' own retries first: a viewer the walk below marks waits for its next look, as today.
       for (const [viewer, m] of [...marks]) {
         m.left -= 1;
         if (m.left > 0) continue;
         if (!sameSession(s)) return;
         await runOne(viewer, false);
       }
+      if (d.owed && sameSession(s)) await walk(false);
     },
 
     async repair() {
@@ -297,6 +471,19 @@ export function createKnowFiller(d: KnowFillerDeps): KnowFiller {
       d.pairs?.want();
       const viewers = await d.viewers();
       await d.pairs?.fill(viewers, () => sameSession(s));
+      if (d.owed) {
+        asked = new Set();
+        // Letters already waiting first, each by a normal run (plan, then send), before any other viewer's plan.
+        let first: string[] = [];
+        try { first = (await d.waiting?.(viewers)) ?? []; } catch { /* the walk below runs everybody anyway */ }
+        for (const viewer of first) {
+          if (!sameSession(s)) return;
+          await runOne(viewer, true);
+        }
+        if (sameSession(s)) await walk(true);
+        if (sameSession(s)) await round();
+        return;
+      }
       for (let i = 0; i < viewers.length; i++) {
         if (i > 0 && i % KNOW_FILLER_REPAIR_SLICE === 0) await d.pause();
         if (!sameSession(s)) return;

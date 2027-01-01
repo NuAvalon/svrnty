@@ -10,7 +10,7 @@
 //  - EV6: a key-set read that fails is not kept: the next plan asks again.
 //  - EV7: the viewer's own key sets are read at every one of their plans, never taken from the shared read.
 //  - EV8: the hold's event: after a hold record for a contact, 'held' plans everybody again and sends that contact nothing.
-//  - EV9: outside an event nothing is shared: one viewer run alone, and the unlock repair, read the book at every plan.
+//  - EV9: one viewer run alone reads the book at every plan; the unlock repair is ONE event: the viewer list, then one read its plans share.
 //  - EV10: a lock and unlock in the middle of an event: the read made before the lock is not used after it.
 //  - EV11: a key row written between the moment the compared forms are taken and the shared read: the next plan reads again.
 //  - EV12: a hold record written in the middle of an event with no nudge (as another tab would): the next plan reads again.
@@ -20,13 +20,15 @@
 //    It also fails when one of those readers reads any other store, or any index.
 //  - EV15: a key row written BETWEEN two events: the second event reads again and the one whose pair key went gets no letter. (With
 //    the drop at a nudge and the clearing at an event's end both planted out, the compare alone has to hold this.)
-//  - EV16: each of the six compared rows, written, changes the compared form; with no write between, two forms are equal.
+//  - EV16: each of the eight compared rows, written, changes the compared form; with no write between, two forms are equal.
 //  - EV17: a clock set back in the middle of an event: the next plan reads again (a negative age counts as too old).
 //  - EV18: the age counts from the END of the shared read: a read that took longer than the limit is still used by the next plan;
 //    exactly the limit after its end it is used, one millisecond later the next plan reads again.
 //  - EV19: a long read does not cover what happened during it: a key row written during it, and a drop during it, each make the
 //    next plan read again.
-// NOT here: two tabs (the key rows' compare is the same read either way, but no second tab is driven), and the arrival side that will
+//  - EV23: Know on, somebody hidden with no nudge (as another tab would) in the middle of a walk: the mark that act wrote makes the next
+//    plan read again. The control: with Know off no mark is written, and the shared read stays.
+// NOT here: a second tab as such (its writes are made here, in the same rows, without a nudge), and the arrival side that will
 // send 'held' (nothing in the app writes a hold record on arrival yet).
 // Run: npx tsx --test src/lib/trust/know-fill-event.test.ts
 import 'fake-indexeddb/auto';
@@ -37,7 +39,7 @@ import {
   initSessionKey, lockSession, storeKey, setActiveFingerprint, getContactByFingerprint, addContact, updateContact,
   issueGatePass, setOutboundGatePass, blockLatchPortsFor, setPairKey, deletePairKey, createCarrierKeyPorts,
   createIdentityHoldPorts, recordFirstIdentity, knowSharedReadStampKeys, linkedOrThrow, knowSharedReadStamp, readIssuedGatePasses,
-  removeGatePassesOfPeer, deleteOutboundGatePass, _writeSecondSetsForTests, removeContact,
+  removeGatePassesOfPeer, deleteOutboundGatePass, _writeSecondSetsForTests, removeContact, createKnowOwedPorts,
 } from '@/lib/identity/client-store';
 import { createCarrierKeys } from '@/lib/carrier/carrier-keys';
 import { applyVisibility } from '@/lib/contacts/contact-visibility';
@@ -123,7 +125,8 @@ test('EV1 one event reads the book once and each contact\'s key sets once; its s
     assert.equal(c.reads.sets, N, 'each contact\'s key sets are read once for the event');
     assert.ok(c.reads.own >= N, 'every plan reads its own viewer');
     assert.equal(c.reads.rows, 0, 'no key read inside a plan looks a single person up in the rows');
-    assert.ok(TX - t0 <= 51 * N + 8, `at most 51 store transactions per viewer and a few (${TX - t0} for ${N}): the book read opens each of the two pass lists once, not once per contact`);
+    // 53 a viewer: 51 for the plan and its letter, and 2 for the walk's stored place (the lap row read and written as the walk passes them).
+    assert.ok(TX - t0 <= 53 * N + 8, `at most 53 store transactions per viewer and a few (${TX - t0} for ${N}): the book read opens each of the two pass lists once, not once per contact`);
     const again = TX;
     c.reads.book = 0; c.reads.sets = 0;
     await fill.filler.nudge({ kind: 'shown' });
@@ -298,7 +301,7 @@ test('EV8 the hold\'s event: after a hold record for a contact, \'held\' plans e
   assert.deepEqual([...new Set(k.sent.filter((p) => p !== erin))].sort(), [...ids].sort(), 'settled again: the other two are sent a table with that contact back');
 });
 
-test('EV9 outside an event nothing is shared: one viewer run alone, and the unlock repair, read the book at every plan', { timeout: 300_000 }, async () => {
+test('EV9 one viewer run alone reads the book at every plan; the unlock repair is one event whose plans share one read', { timeout: 300_000 }, async () => {
   const ids = await people(3);
   const c = counted();
   const fill = createKnowFill(A(), keeping().carrier, c.options);
@@ -311,9 +314,9 @@ test('EV9 outside an event nothing is shared: one viewer run alone, and the unlo
   assert.equal(c.reads.own, 0, 'and no viewer is read apart from the book');
   c.reads.book = 0;
   await fill.filler.repair();
-  assert.ok(c.reads.book >= 1 + ids.length, `the repair lists the viewers and then every plan reads for itself (${c.reads.book} reads for ${ids.length} viewers)`);
-  assert.equal(c.reads.sets, 0);
-  assert.equal(c.reads.own, 0);
+  assert.equal(c.reads.book, 2, `the repair lists the viewers, then its plans share ONE read (${c.reads.book} reads for ${ids.length} viewers)`);
+  assert.equal(c.reads.sets, ids.length, 'as in EV1: each contact\'s key sets are read once for the event');
+  assert.ok(c.reads.own >= ids.length, 'as in EV1: every plan reads its own viewer');
 });
 
 test('EV10 a lock and an unlock in the middle of an event: the read made before the lock is not used after it', { timeout: 300_000 }, async () => {
@@ -458,11 +461,11 @@ test('EV15 a key row written between two events: the second event reads again an
   assert.equal(k.sent.includes(ids[1]), false, 'the one whose pair key went gets no letter in the second event');
 });
 
-test('EV16 each of the six compared rows, written, changes the compared form; with no write between, two forms are equal', { timeout: 300_000 }, async () => {
+test('EV16 each of the eight compared rows, written, changes the compared form; with no write between, two forms are equal', { timeout: 300_000 }, async () => {
   const ids = await people(2);
   const erin = await withIdentity();
   const keys = knowSharedReadStampKeys(A());
-  assert.equal(keys.length, 6);
+  assert.equal(keys.length, 8);
   const forms = async () => JSON.parse(await knowSharedReadStamp(A())) as unknown[];
   assert.equal(await knowSharedReadStamp(A()), await knowSharedReadStamp(A()), 'CONTROL: with no write between, two forms are equal');
   const changes = async (row: number, label: string, write: () => Promise<unknown>) => {
@@ -493,6 +496,11 @@ test('EV16 each of the six compared rows, written, changes the compared form; wi
         tx.oncomplete = () => res(); tx.onabort = () => rej(tx.error);
       });
     } finally { db.close(); }
+  });
+  await changes(6, 'the identity list', () => withIdentity());
+  await changes(7, 'the walk\'s mark', async () => {
+    const p = createKnowOwedPorts(A());
+    assert.notEqual(await p.renew(await p.peek()), null, 'the mark was written');
   });
 });
 
@@ -654,4 +662,31 @@ test('EV22 a person the refreshed book no longer has loses the kept key sets: ba
   assert.equal(new Set(k.sent).size, 4, 'CONTROL: every viewer got a letter');
   assert.equal(c.reads.book, booksAtReturn + 1, 'CONTROL: the last plan\'s read was made by the age');
   assert.equal(asked.get(first), before + 1, 'their key sets were asked again: the answer kept before they left the book was not used');
+});
+
+/** One nudge over three people; at the first letter somebody else is hidden, with no nudge. The book reads made by the first letter to another viewer. */
+async function hiddenElsewhere(): Promise<{ readsAtNext: number; owedAtEnd: boolean | undefined }> {
+  const ids = await people(3);
+  const c = counted();
+  let first = '';
+  let readsAtNext = 0;
+  const k = keeping(async (peer) => {
+    if (first === '') {
+      first = peer;
+      const r = (await getContactByFingerprint(A(), ids.find((p) => p !== peer)!))!;
+      await updateContact(r.id, { metadata: applyVisibility(r.metadata, false) } as never);
+    } else if (peer !== first && readsAtNext === 0) readsAtNext = c.reads.book;
+  });
+  await createKnowFill(A(), k.carrier, c.options).filler.nudge({ kind: 'shown' });
+  const p = createKnowOwedPorts(A());
+  return { readsAtNext, owedAtEnd: (await p.open(await p.peek()))?.owed };
+}
+test('EV23 CONTROL Know off: a hide with no nudge writes no mark, and the next plan uses the shared read', { timeout: 300_000 }, async () => {
+  assert.equal((await hiddenElsewhere()).readsAtNext, 1);
+});
+test('EV23 Know on: somebody hidden in another tab in the middle of a walk: the next plan reads the book again, and the walk ends with nothing owed', { timeout: 300_000 }, async () => {
+  process.env.NEXT_PUBLIC_KNOW_TEST_BUILD = 'true';
+  try {
+    assert.deepEqual(await hiddenElsewhere(), { readsAtNext: 2, owedAtEnd: false });
+  } finally { delete process.env.NEXT_PUBLIC_KNOW_TEST_BUILD; }
 });

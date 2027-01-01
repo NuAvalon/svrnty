@@ -1,6 +1,6 @@
 import { confirmRecovery } from './fixtures/confirm-recovery';
 import { test, expect, type Page } from '@playwright/test';
-import { execFileSync } from 'node:child_process';
+import { bundleForPage } from './helpers/bundle-for-page';
 
 // These specs inject a test harness with addScriptTag, which the page's script policy refuses, as it should.
 test.use({ bypassCSP: true });
@@ -23,7 +23,7 @@ const CONTROL = !!process.env.CAS_CONTROL;
 // circomlibjs is external: client-store reaches it only through a dynamic import() on the (flagged, dark) beacon path, which the app's own bundler splits out
 // and loads lazily, but esbuild must resolve it at build time and it needs Node built-ins a browser bundle does not have. These harnesses never call it.
 const bundle = (file: string): string =>
-  execFileSync('node_modules/.bin/esbuild', [file, '--bundle', '--format=iife', '--platform=browser', '--alias:@=./src', '--external:circomlibjs'], { encoding: 'utf8', maxBuffer: 32 * 1024 * 1024 });
+  bundleForPage(file);
 
 async function genesis(page: Page, name: string) {
   await page.goto('/');

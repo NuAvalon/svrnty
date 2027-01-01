@@ -1,7 +1,7 @@
 import { confirmRecovery } from './fixtures/confirm-recovery';
 import { test, expect, type Page } from '@playwright/test';
-import { execFileSync } from 'node:child_process';
 import { makeE2EIdentity, depositNote, type E2EIdentity } from './fixtures/deposit-note';
+import { bundleForPage } from './helpers/bundle-for-page';
 
 // The harness is injected with addScriptTag, which the page's script policy refuses, as it should.
 test.use({ bypassCSP: true });
@@ -18,7 +18,7 @@ test.use({ bypassCSP: true });
  */
 const PASS = 'e2e-passphrase-1234';
 const bundle = (file: string): string =>
-  execFileSync('node_modules/.bin/esbuild', [file, '--bundle', '--format=iife', '--platform=browser', '--alias:@=./src', '--external:circomlibjs'], { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 });
+  bundleForPage(file);
 
 /** Capitals and colons, the spelling an older import leaves a fingerprint in. */
 const colonForm = (fp: string): string => fp.toUpperCase().replace(/(..)/g, '$1:').slice(0, -1);

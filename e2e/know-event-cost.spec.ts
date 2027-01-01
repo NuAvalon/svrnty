@@ -1,10 +1,10 @@
 import { confirmRecovery } from './fixtures/confirm-recovery';
 import { test, expect, type Page } from '@playwright/test';
-import { execFileSync } from 'node:child_process';
 import { generateKey, readPrivateKey } from 'openpgp';
 import { generatePQKeypairBundle, uint8ToBase64 } from '../src/lib/crypto/pq';
 import { mintCanonicalFingerprint } from '../src/lib/identity/fingerprint';
 import type { KnowCostCard, KnowCostEvent } from './helpers/know-event-cost-harness';
+import { bundleForPage } from './helpers/bundle-for-page';
 
 // The harness is injected with addScriptTag, which the page's script policy refuses, as it should.
 test.use({ bypassCSP: true });
@@ -28,7 +28,7 @@ const PASS = 'e2e-passphrase-for-this-run';
 const SIZES = [10, 40, 80, 120, 240];
 
 const bundle = (file: string): string =>
-  execFileSync('node_modules/.bin/esbuild', [file, '--bundle', '--format=iife', '--platform=browser', '--alias:@=./src', '--external:circomlibjs'], { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 });
+  bundleForPage(file);
 
 async function genesis(page: Page, name: string) {
   await page.goto('/');

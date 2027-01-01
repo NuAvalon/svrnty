@@ -27,26 +27,29 @@
 //  - A shared key set is handed out only through the hold's guard, with "unsettled" from the book of the same plan.
 //  - Every nudge drops the shared read first: a new event never starts from an older one's, and a plan that starts after a nudge
 //    reads again. A read that was under way when the nudge came is used by the plan that made it and never kept for the next.
-//  - At every plan six stored rows are compared, stored form against stored form, with what they were when the shared read
+//  - At every plan eight stored rows are compared, stored form against stored form, with what they were when the shared read
 //    began: the four the key list and "linked" come from (pair keys, second sets, passes issued, passes held), the identity
-//    hold's index, and the marker that says which key gives the row ids. A write of a sealed one, by any tab, seals it again
-//    (every hold record's write seals the index again), so the next plan sees a difference and reads again. The forms are
-//    taken BEFORE the shared read, never after.
+//    hold's index, the marker that says which key gives the row ids, the identity list, which joins a contact with its DID, and
+//    the walk's mark, which every act that changes an answer writes in its own commit (so a hide in another tab is seen at once).
+//    A write of a sealed one, by any tab, seals it again (every hold record's write seals the index again), so the next plan
+//    sees a difference and reads again. The forms are taken BEFORE the shared read, never after.
 //  - "linked" may also come from the carrier's rows: once something fills the relink holder (nothing in the app does yet), the
-//    linked read also reads them, and they are NOT among the six compared rows. So a carrier write with no nudge is seen only after
-//    KNOW_EVENT_READ_MAX_AGE_MS: for that long a line can be drawn, or missing, on an old "linked". The piece that fills the holder
-//    adds those rows to the compare (a seventh stamp key) with an event test that fills the holder and is red without that key.
+//    linked read also reads them. The standing relink row marks in its own commit, so the compare above sees it at the next plan. A
+//    carrier row that only OWES that relink row marks nothing until the carrier's next tick writes it: until then, and at most for
+//    KNOW_EVENT_READ_MAX_AGE_MS, a line can be drawn, or missing, on an old "linked". The piece that fills the holder brings an event
+//    test for it.
 //  - A plan that starts more than KNOW_EVENT_READ_MAX_AGE_MS after the shared read ENDED, or before it by the clock, reads again. So a row
 //    in use is at most that limit plus the time one book read took old. That limit alone covers a
 //    contact row or a latch written with no nudge (another tab, or a caller that does not nudge yet).
 //  - A key-set read that fails is never kept; the next plan asks again. No pair key (null) is an answer and is kept.
-//  - When the age ALONE made a read (the compare said the six rows are as they were, and no nudge or lock came), the
+//  - When the age ALONE made a read (the compare said the eight rows are as they were, and no nudge or lock came), the
 //    key sets already read go to the new read: a key set comes from compared rows only, so "same" covers it. Only for people the
 //    new book still has. Any other reason for a read starts with none. A key row written while such a read is under way is seen
 //    by the next plan, not by the one that made the read.
 //  - It lives in memory, in this one owner's fill: gone when the last event in progress ends, and never used after a lock or an
 //    identity switch.
-// Outside an event (a look's retry, the unlock repair, one viewer run alone) nothing is shared: a book per plan, as before.
+// Outside an event (a look's marked retries, one viewer run alone) nothing is shared: a book per plan, as before. The walk, started by
+// a look or by the unlock, is one event: its plans share one read.
 //
 // Each store object is built per operation, because each pins one session snapshot at its first use.
 import { bytesToHex, randomBytes } from '@noble/hashes/utils.js';
@@ -54,8 +57,9 @@ import type { CarrierIncoming, CarrierKeySets, UpdateCarrier } from '@/lib/carri
 import { createCarrierKeys } from '@/lib/carrier/carrier-keys';
 import { readVisibility } from '@/lib/contacts/contact-visibility';
 import {
-  createCarrierKeyPorts, createKnowClockPorts, createKnowTablePorts, createKnowViewerPorts, getAllContacts, isPeerLatchedAnySource, isSessionUnlocked,
-  knowSharedReadStamp, LatchUnreadableError, linkedOrThrow, linkedPortsForMany, onSessionLock, sendKnowViewerRows,
+  createCarrierKeyPorts, createKnowClockPorts, createKnowOwedPorts, createKnowTablePorts, createKnowViewerPorts, getAllContacts,
+  isPeerLatchedAnySource, isSessionUnlocked, knowSharedReadStamp, LatchUnreadableError, linkedOrThrow, linkedPortsForMany, onSessionLock,
+  sendKnowViewerRows,
 } from '@/lib/identity/client-store';
 import { keysUnsettled } from '@/lib/identity/identity-hold-reader';
 import { blockedPersonIndex } from './admit-person';
@@ -224,7 +228,7 @@ export function createKnowFill(owner: string, carrier: KnowFillCarrier, opts: Kn
   const sharedNow = async (): Promise<Shared> => {
     const kept = shared;
     const age = kept ? now() - kept.at : -1; // a clock set back gives a negative age: that counts as too old
-    // The six compared rows, absent ones included, as one string. A compare that can't be read counts as changed.
+    // The eight compared rows, absent ones included, as one string. A compare that can't be read counts as changed.
     const seen = kept && current(kept) ? await knowSharedReadStamp(owner).catch(() => null) : null;
     const same = kept !== null && seen !== null && seen === kept.stamp && current(kept);
     if (kept && same && age >= 0 && age <= KNOW_EVENT_READ_MAX_AGE_MS) return kept;
@@ -388,12 +392,24 @@ export function createKnowFill(owner: string, carrier: KnowFillCarrier, opts: Kn
     onOwed: (viewer, ask) => late.filler?.owe(viewer, ask),
   });
 
+  // Inside an event the list comes from the shared read; each viewer's own link and latch are read again at their plan.
+  const admitted = async () => [...(events > 0 ? (await sharedNow()).people : await readBook()).values()].map((p) => p.entry).filter(knowAdmitted).map((e) => e.peer);
+  /** The viewers with a letter waiting, run first at an unlock. A row that can't be read counts as waiting: its own run decides. */
+  const waiting = async (viewers: string[]) => {
+    const rows = createKnowViewerPorts(owner);
+    const out: string[] = [];
+    for (const viewer of viewers) {
+      const r = await rows.read(viewer);
+      if (r.state === 'unreadable' || (r.state === 'read' && r.row.pending.length > 0)) out.push(viewer);
+    }
+    return out;
+  };
+
   const filler = createKnowFiller({
     sender,
     receiver,
     unlocked: isSessionUnlocked,
-    // Inside an event the list comes from the shared read; each viewer's own link and latch are read again at their plan.
-    viewers: async () => [...(events > 0 ? (await sharedNow()).people : await readBook()).values()].map((p) => p.entry).filter(knowAdmitted).map((e) => e.peer),
+    viewers: admitted,
     shared: { event, drop },
     latched: (peer) => isPeerLatchedAnySource(owner, peer),
     forgetRow,
@@ -401,6 +417,10 @@ export function createKnowFill(owner: string, carrier: KnowFillCarrier, opts: Kn
     pairs,
     // The periodic check (the 14-day digest round): its one stored time, the time and the session, as one object.
     digest: { clock: createKnowClockPorts(owner), now, session: () => lockEpoch },
+    // The walk over the stored mark: the unlock repair, a nudge's run over everybody and the look are one walk, its rows per walk.
+    owed: () => createKnowOwedPorts(owner),
+    waiting,
+    now,
   });
   late.filler = filler;
 

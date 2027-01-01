@@ -7,7 +7,7 @@ import assert from 'node:assert/strict';
 import { mintHybridRecipient, type HybridRecipient } from '@/lib/sync/hybrid-test-fixture';
 import {
   initSessionKey, lockSession, storeKey, setActiveFingerprint, getContactByFingerprint, addContact, updateContact,
-  issueGatePass, setOutboundGatePass, setPairKey, createKnowClockPorts, storeIdentity, isOwnerVerifiedBySession,
+  issueGatePass, setOutboundGatePass, setPairKey, createKnowClockPorts, createKnowOwedPorts, storeIdentity, isOwnerVerifiedBySession,
   createIdentityHoldPorts, recordFirstIdentity,
 } from '@/lib/identity/client-store';
 import { applyVisibility } from '@/lib/contacts/contact-visibility';
@@ -129,6 +129,7 @@ test('E1 one round is ONE event: with the clock held still, two due viewers cost
   await linkedShown(bob, true); await linkedShown(carol, true);
   await storeIdentity(A(), { name: 'alice' } as never); lockSession(); await initSessionKey('session-pass');
   assert.equal(isOwnerVerifiedBySession(A()), true, 'CONTROL (setup): the session is proved for the owner');
+  { const p = createKnowOwedPorts(A()); const raw = await p.renew(await p.peek()); assert.ok(raw && await p.clear(raw), 'CONTROL (setup): nothing is owed'); }
   const T = 100 * DAY; // held still: the shared read never ages past KNOW_EVENT_READ_MAX_AGE_MS inside this round
   const clock = createKnowClockPorts(A());
   assert.equal(await clock.read(), null, 'CONTROL (setup): no stored time yet'); // a write needs a read before it on the same port

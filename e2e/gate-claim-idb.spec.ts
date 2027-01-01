@@ -1,7 +1,7 @@
 import { confirmRecovery } from './fixtures/confirm-recovery';
 import { test, expect, type Page } from '@playwright/test';
-import { execFileSync } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
+import { bundleForPage } from './helpers/bundle-for-page';
 
 // The harness is injected with addScriptTag, which the page's script policy refuses, as it should.
 test.use({ bypassCSP: true });
@@ -21,7 +21,7 @@ const PASS = 'e2e-passphrase-1234';
 const SALT_FOUND_AS = /^[0-9a-f]{64}$/;
 
 const bundle = (file: string): string =>
-  execFileSync('node_modules/.bin/esbuild', [file, '--bundle', '--format=iife', '--platform=browser', '--alias:@=./src', '--external:circomlibjs'], { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 });
+  bundleForPage(file);
 const HARNESS = (() => { let cached: string | null = null; return () => (cached ??= bundle('e2e/helpers/gate-claim-harness.ts')); })();
 
 async function genesis(page: Page, name: string) {
