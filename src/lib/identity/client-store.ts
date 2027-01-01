@@ -3352,6 +3352,110 @@ export function parseGateDocumentValue(x: unknown): GateDocumentValue | null {
   return { v: 1, first: r.first, firstKeys: r.firstKeys };
 }
 
+// Local to this device. This row is neither an owner key nor proof of a passphrase.
+const ownDocumentKey = (owner: string) => `own_document:${owner}`;
+type OwnDocument = FirstDocument & { did: string; stateHash: string };
+
+export class OwnDocumentConflict extends Error {
+  constructor() {
+    super('The recovery words and the document on this device identify different roots.');
+    this.name = 'OwnDocumentConflict';
+  }
+}
+
+function checkOwnDocument(owner: string, doc: FirstDocument): OwnDocument | null {
+  const checked = checkedIdentity(doc);
+  if ('refused' in checked || checked.current_fp !== owner) return null;
+  return { first: doc.first, firstKeys: doc.firstKeys, did: checked.did, stateHash: checked.root };
+}
+
+async function openOwnDocument(owner: string, row: StoredRow, key: CryptoKey): Promise<OwnDocument | null> {
+  if (!row || row.key !== ownDocumentKey(owner) || typeof row.value !== 'string') return null;
+  try {
+    const payload = JSON.parse(row.value);
+    if (payload?.enc_version !== CONTACT_ENC_VERSION || typeof payload.iv !== 'string' ||
+        typeof payload.ciphertext !== 'string' || Object.keys(payload).length !== 3) return null;
+    const value = parseGateDocumentValue(await decryptContactRecord(key, ownDocumentKey(owner), owner, payload));
+    if (!value) return null;
+    return checkOwnDocument(owner, { first: fromBase64(value.first), firstKeys: fromBase64(value.firstKeys) });
+  } catch {
+    return null;
+  }
+}
+
+/** The owner's own first document, as this device holds it. 'unreadable' isn't always damage: an owner who isn't the active one reads so too, however sound the row is. */
+export async function ownDocument(owner: string): Promise<'none' | 'locked' | 'unreadable' | OwnDocument> {
+  try {
+    const row = await txGet<StoredRow>('settings', ownDocumentKey(owner));
+    if (row === null) return 'none';
+    if (!_sessionKey) return 'locked';
+    const snap = sealSnapshot();
+    const doc = await openOwnDocument(owner, row, snap.key);
+    if (await getActiveFingerprint() !== owner || snap.revoked) return _sessionKey ? 'unreadable' : 'locked';
+    return doc ?? 'unreadable';
+  } catch {
+    return 'unreadable';
+  }
+}
+
+async function sealOwnDocument(owner: string, doc: FirstDocument, snap: SessionSnapshot) {
+  const key = ownDocumentKey(owner);
+  const body = { v: 1, first: toBase64(doc.first), firstKeys: toBase64(doc.firstKeys) };
+  return { key, value: await holdSealer(owner, () => snap).seal(key, body) };
+}
+
+function requireSameDocument(held: OwnDocument, doc: OwnDocument) {
+  if (held.did !== doc.did || held.stateHash !== doc.stateHash) throw new OwnDocumentConflict();
+}
+
+// Check before session initialization can write migrations. Check again at the write.
+export async function assertOwnDocumentBeforeRestore(owner: string, passphrase: string, document: FirstDocument) {
+  const doc = checkOwnDocument(owner, document);
+  if (!doc) throw new Error('Invalid first document for this identity');
+  const row = await txGet<StoredRow>('settings', ownDocumentKey(owner));
+  if (!row) return;
+  if (_sessionKey) {
+    const current = await openOwnDocument(owner, row, _sessionKey);
+    if (current) requireSameDocument(current, doc);
+  }
+  const salt = (await txGet<{ value: string }>('settings', 'key_encryption_salt'))?.value;
+  if (!salt) return;
+  const held = await openOwnDocument(owner, row, await keyPerSalt(passphrase)(salt));
+  if (held) requireSameDocument(held, doc);
+}
+
+async function documentForReseal(owner: string) {
+  const key = ownDocumentKey(owner);
+  const row = await txGet<StoredRow>('settings', key);
+  if (!row) return { key, row, doc: null };
+  if (!_sessionKey) throw new LegacyDeviceRefused('does-not-open');
+  const snap = sealSnapshot();
+  const doc = await openOwnDocument(owner, row, snap.key);
+  assertLive(snap);
+  if (!doc) throw new LegacyDeviceRefused('unreadable-record');
+  return { key, row, doc };
+}
+
+// Call only with the public output of seed preparation, never with imported fields.
+export async function storeOwnDocument(owner: string, document: FirstDocument): Promise<void> {
+  const doc = checkOwnDocument(owner, { first: document.first.slice(), firstKeys: document.firstKeys.slice() });
+  if (!doc) throw new Error('Invalid first document for this identity');
+  const snap = sealSnapshot();
+  const key = ownDocumentKey(owner);
+  const row = await txGet<StoredRow>('settings', key);
+  const held = await openOwnDocument(owner, row, snap.key);
+  assertLive(snap);
+  if (held) {
+    requireSameDocument(held, doc);
+    return;
+  }
+  const value = await sealOwnDocument(owner, doc, snap);
+  const written = await sealedCommit(await openDB(), [
+    { store: 'settings', key, expected: row }, epochExpectOf(snap),
+  ], [{ store: 'settings', value }]);
+  if (!written) throw new Error('The identity document changed during the write');
+}
+
 function gateDocumentRowPrefix(ownerFingerprint: string): string {
   return `gate_document:${ownerFingerprint}:`;
 }
@@ -6274,11 +6378,15 @@ export async function sealLegacyDevice(fingerprint: string, newPassphrase: strin
     const manifestKey = contactManifestSettingKey(fingerprint);
     const stray = await txGet<Record<string, unknown>>('settings', manifestKey);
     if (!keyRow || keyRecordForm('keys', keyRow) !== 'legacy' || (await deviceKeyState(fingerprint)) !== 'legacy-only') throw new LegacyDeviceRefused('not-legacy-only');
+    const prior = await documentForReseal(fingerprint);
     await initSessionKey(newPassphrase);
     snap = sealSnapshot();
+    const replacement = prior.doc && await sealOwnDocument(fingerprint, prior.doc, snap);
     const sealed = { fingerprint, ...(await encryptKeyData({ privateKey: keyRow.privateKey as string, passphrase: keyRow.passphrase as string }, snap)) };
     const sealExpects: Expect[] = [{ store: 'keys', key: fingerprint, expected: keyRow as StoredRow }, { store: 'settings', key: manifestKey, expected: (stray ?? null) as StoredRow }, epochExpectOf(snap)];
     const sealOps: TxOp[] = [{ store: 'keys', value: sealed }, ...(stray ? [{ store: 'settings', delete: manifestKey }] : [])];
+    sealExpects.push({ store: 'settings', key: prior.key, expected: prior.row });
+    if (replacement) sealOps.push({ store: 'settings', value: replacement });
     if (!(await sealedCommit(await openDB(), sealExpects, sealOps))) throw new LegacyDeviceRefused('changed');
     // Read back what the commit wrote. When it is not byte for byte that row, another writer replaced it in between (a restore in another tab): theirs stands as it is
     // and nothing more is written. A read that fails is treated as "does not open".
@@ -6287,13 +6395,14 @@ export async function sealLegacyDevice(fingerprint: string, newPassphrase: strin
     try { written = await txGet<Record<string, unknown>>('keys', fingerprint); } catch { readFailed = true; }
     if (!readFailed && !sameStoredRow(written as StoredRow, sealed as StoredRow)) throw new LegacyDeviceRefused(stray ? 'changed-after-seal' : 'changed');
     if (readFailed || !(await keyRecordOpens(written, snap.key, ENC_VERSION))) {
-      // Put back EXACTLY what the commit changed (the plaintext key row, and the stray manifest it removed), expecting EXACTLY the row the commit wrote: never the row
+      // Put back EXACTLY what the commit changed (the plaintext key, prior document and stray manifest), expecting EXACTLY the row the commit wrote: never the row
       // just read, which could be another writer's. A plain compare-and-commit: what it writes back is the old plaintext, under no session key, so a lock or a switch
       // that landed meanwhile must not stop it. When it loses its compare (another writer, a manifest written meanwhile), or fails, what the device holds is not known.
       let restored = false;
       try {
-        restored = await plainCommit(await openDB(), [{ store: 'keys', key: fingerprint, expected: sealed as StoredRow }, { store: 'settings', key: manifestKey, expected: null }],
-          [{ store: 'keys', value: keyRow }, ...(stray ? [{ store: 'settings', value: stray }] : [])]);
+        restored = await plainCommit(await openDB(), [{ store: 'keys', key: fingerprint, expected: sealed as StoredRow }, { store: 'settings', key: manifestKey, expected: null },
+            { store: 'settings', key: prior.key, expected: replacement }],
+          [{ store: 'keys', value: keyRow }, ...(prior.row ? [{ store: 'settings', value: prior.row }] : []), ...(stray ? [{ store: 'settings', value: stray }] : [])]);
       } catch { restored = false; }
       throw new LegacyDeviceRefused(restored ? 'read-back' : 'changed-after-seal');
     }
