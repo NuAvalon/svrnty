@@ -42,10 +42,11 @@ test('SW1 a GET of anything under /api/satellite/ is NOT handled by the worker: 
   }
 });
 
-test('SW2 CONTROL: the worker still handles other /api/ GETs and build assets network-first, so SW1 is looking at a real exclusion and not a worker that handles nothing', async () => {
-  assert.equal((await fire('https://app.test/api/version')).handled, true, 'another /api/ GET is still handled');
-  assert.equal((await fire('https://app.test/api/satellite')).handled, true, 'the exclusion is the prefix with its trailing slash, not a bare path that merely starts alike');
+test('SW2 CONTROL: the worker still handles build assets and the page shell, so SW1 is looking at a real exclusion and not a worker that handles nothing (since v6 no /api/ GET is handled at all: sw-network-only.test.ts)', async () => {
   assert.equal((await fire('https://app.test/_next/static/chunk.js')).handled, true);
+  const w = loadWorker(); let handled = false;
+  w.handlers.fetch({ request: { method: 'GET', url: 'https://app.test/', mode: 'navigate', headers: new Headers({ accept: 'text/html' }) }, respondWith: () => { handled = true; }, waitUntil: () => {} });
+  assert.equal(handled, true, 'the page shell is handled');
   assert.equal((await fire('https://app.test/api/satellite/allowed/' + 'ab'.repeat(32), 'POST')).handled, false, 'non-GET requests were never handled');
 });
 

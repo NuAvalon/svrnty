@@ -12,6 +12,11 @@ const nextConfig: NextConfig = {
     // ALWAYS defined: 'true' only in a dev build that opted in to the Know test. See src/lib/trust/know-live.ts.
     NEXT_PUBLIC_KNOW_TEST_BUILD: knowTestBuildFlag(process.env),
   },
+  // Every /api/ answer is private or live (the mailbox check, contacts, signals, the satellite's answers): the browser's own disk cache must not keep it either, refused answers included.
+  // Set here, in one place: middleware.ts can't, its matcher leaves api/relay out for the body cap.
+  async headers() {
+    return [{ source: '/api/:path*', headers: [{ key: 'Cache-Control', value: 'no-store' }] }];
+  },
   eslint: {
     ignoreDuringBuilds: true,
   },
