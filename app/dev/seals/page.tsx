@@ -26,7 +26,7 @@ const SAMPLES = [
 ];
 
 function fmtGroups(fp: string): string {
-  return fingerprintHex(fp).match(/.{1,4}/g)?.join('·') ?? fp;
+  return fingerprintHex(fp).match(/.{1,4}/g)?.join(' ') ?? fp;
 }
 
 function habitBlurb(fp: string): string {
