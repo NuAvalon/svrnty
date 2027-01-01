@@ -100,7 +100,7 @@ test('eight out of twenty leave and twelve wait for the window boundary', async 
   assert.equal(t.posts.length, 8);
   assert.equal(replies.length, 20);
   assert.equal(replies.filter(r => r.mailboxAck).length, 8);
-  for (const r of replies.slice(8)) assert.deepEqual(r, { peer: r.peer, mailboxAck: false, deferred: true, holdUntil: 60100 });
+  for (const r of replies.slice(8)) assert.deepEqual(r, { peer: r.peer, mailboxAck: false, deferred: true, holdUntil: 60100, neverLeft: true });
 });
 
 test('a spent window returns immediately without waiting or planning', async () => {
@@ -474,7 +474,7 @@ test('W1 a body that does not fit what is left of the window makes no request an
   const t = rig({ maxBytesPerWindow: room, sealForBox: sized(sizes) });
   assert.ok((await t.depositBatch([cell('a')]))[0].mailboxAck, 'the first small one leaves');
   const [big] = await t.depositBatch([cell('b')]);
-  assert.deepEqual(big, { peer: 'b', mailboxAck: false, deferred: true, holdUntil: 60100 }, 'the big one waits for the window end');
+  assert.deepEqual(big, { peer: 'b', mailboxAck: false, deferred: true, holdUntil: 60100, neverLeft: true }, 'the big one waits for the window end');
   assert.equal(t.posts.length, 1, 'and made no request');
   assert.ok((await t.depositBatch([cell('c')]))[0].mailboxAck, 'a small one after it still leaves');
   assert.deepEqual(t.posts.map((p) => p.id), [box('a'), box('c')]);
@@ -658,4 +658,128 @@ test('E7 a storedSize that throws or is not a whole number gives no early answer
     assert.deepEqual(out.map((r) => r.mailboxAck), [true, true]);
     assert.equal(t.counters.includes('dependency-error'), false);
   }
+});
+
+// N: `neverLeft` is the one thing a sender may build "nobody can have this cell" on. A lost answer or a "too many requests" is never that.
+test('N1 a cell whose request went out is never called neverLeft, whatever the answer; one with no request always is', async () => {
+  const answers: Array<[string, () => Promise<{ status: number }>, boolean | undefined]> = [
+    ['taken', async () => ({ status: 200 }), undefined],
+    ['429 alone', async () => ({ status: 429 }), true],
+    ['refused', async () => ({ status: 500 }), undefined],
+    ['no answer', async () => { throw new Error('gone'); }, undefined],
+  ];
+  for (const [name, fetch, deferred] of answers) {
+    const [r] = await rig({ fetch }).depositBatch(batch(1));
+    assert.deepEqual([r.deferred, r.neverLeft], [deferred, undefined], name);
+  }
+  let calls = 0;
+  const lost = rig({ fetch: async () => { if (calls++ === 0) throw new Error('stored, but the answer was lost'); return { status: 429 }; } });
+  const [r] = await lost.depositBatch(batch(1));
+  assert.equal(lost.posts.length, 2, 'control: asked twice');
+  assert.deepEqual([r.deferred, r.neverLeft], [true, undefined], 'deferred, but it left');
+});
+
+test('N2 no request: a spent window, a resting mailbox, no route, a block, a failed seal, the time limit before its turn', async () => {
+  const spent = rig({ maxPerWindow: 2 });
+  assert.deepEqual((await spent.depositBatch(batch(3))).map((r) => r.neverLeft), [undefined, undefined, true]);
+  const resting = rig({ fetch: async () => ({ status: 429 }) });
+  await resting.depositBatch(batch(1));
+  const n = resting.posts.length;
+  assert.equal((await resting.depositBatch(batch(1)))[0].neverLeft, true);
+  assert.equal(resting.posts.length, n, 'control: nothing was asked');
+  for (const over of [{ routeFor: () => ({ route: 'hold' as const }) }, { isLatched: async () => true }, { sealForBox: () => { throw new Error('no'); } }] as Partial<CarrierTransportDeps>[]) {
+    const t = rig(over);
+    assert.equal((await t.depositBatch(batch(1)))[0].neverLeft, true, Object.keys(over)[0]);
+    assert.equal(t.posts.length, 0);
+  }
+  const slow = rig({ callBudgetMs: 40, postTimeoutMs: 1000, fetch: () => new Promise(() => {}) });
+  const said = await slow.depositBatch(batch(2));
+  assert.equal(slow.posts.length, 1, 'control: the first hung until the limit');
+  assert.deepEqual(said.map((r) => r.neverLeft), [undefined, true]);
+});
+
+test('N3 a reply says neverLeft only when no request went out for that cell in the call', async () => {
+  const one = async (over: Partial<CarrierTransportDeps>) => (await rig(over).depositBatch(batch(1)))[0];
+  assert.equal((await one({})).neverLeft, undefined, 'taken');
+  assert.equal((await one({ fetch: async () => ({ status: 429 }) })).neverLeft, undefined, '"too many requests"');
+  assert.equal((await one({ fetch: async () => ({ status: 500 }) })).neverLeft, undefined, 'refused');
+  assert.equal((await one({ fetch: async () => { throw new Error('gone'); } })).neverLeft, undefined, 'no answer');
+  let n = 0;
+  const lostThenBusy = await one({ fetch: async () => { if (n++ === 0) throw new Error('gone'); return { status: 429 }; } });
+  assert.equal(n, 2, 'control: tried twice in the call');
+  assert.equal(lostThenBusy.neverLeft, undefined, 'no answer, then "too many requests"');
+  assert.equal((await one({ isLatched: async () => true })).neverLeft, true, 'blocked before the request');
+  assert.equal((await one({ sealForBox: () => { throw new Error('seal'); } })).neverLeft, true, 'could not be sealed');
+  const t = rig({ maxPerWindow: 2 });
+  assert.deepEqual((await t.depositBatch(batch(3))).map((r) => r.neverLeft), [undefined, undefined, true], 'no room left in the window');
+});
+
+test('N4 the caller\'s rank decides who gets the room when not all fit; a mailbox counts by the best one still in its queue', async () => {
+  const t = rig({ maxPerWindow: 3 });
+  const cells = [{ ...cell('1'), rank: 2 }, cell('2'), { ...cell('3'), rank: 2 }, { ...cell('3', 9), rank: 0 }, { ...cell('4'), rank: 1 }];
+  const said = await t.depositBatch(cells);
+  assert.deepEqual(t.posts.map((p) => p.id), [box('2'), box('3'), box('3')], 'those with the room, in the order without ranks');
+  assert.deepEqual(said.map((r) => r.neverLeft ?? false), [true, false, false, false, true]);
+});
+
+// The relay sees the order of the posts: it must not tell which letter ends a contact, or which ones are line letters.
+const LETTER = 1180;
+const real = (over: Partial<CarrierTransportDeps> = {}) => rig({
+  storedSize: (n) => (n > LETTER ? 17_274 : 4_530), sealForBox: (c) => bytes('x'.repeat(c.sealed.length > LETTER ? 17_274 : 4_530)), smallBodyMaxBytes: 11_246, smallReserveCells: 2, maxPerWindow: 40, ...over,
+});
+const ids = (t: ReturnType<typeof rig>) => t.posts.map((p) => p.id);
+const plain = (cells: { peer: string; sealed: Uint8Array; rank?: number }[]) => cells.map(({ peer, sealed }) => ({ peer, sealed }));
+
+test('N5 when all fit, the posts leave in the same order as without ranks: a cut at every place, and random mixes', async () => {
+  for (let z = 1; z <= 10; z++) {
+    const cells = batch(10).map((c, i) => ({ ...c, rank: i + 1 === z ? 0 : 2 }));
+    const t = real({ maxPerWindow: 10 });
+    await t.depositBatch(cells);
+    assert.deepEqual(ids(t), batch(10).map((c) => box(c.peer)), `the cut for ${z}`);
+  }
+  let seed = 7;
+  const pick = (n: number) => (seed = (seed * 48271) % 2147483647) % n;
+  for (let round = 0; round < 200; round++) {
+    const cells = Array.from({ length: 2 + pick(20) }, () => ({ ...cell((1 + pick(8)).toString(16), [348, LETTER, LETTER, 8348][pick(4)]), rank: pick(3) }));
+    const fate = Array.from({ length: cells.length * 2 }, () => pick(6));
+    const run = async (batchOf: typeof cells | ReturnType<typeof plain>) => {
+      let n = 0;
+      const t = real({ fetch: async () => ({ status: fate[n++] === 0 ? 500 : 200 }) });
+      const said = await t.depositBatch(batchOf);
+      return { ids: ids(t), said };
+    };
+    assert.deepEqual(await run(cells), await run(plain(cells)), `round ${round}`);
+  }
+});
+
+test('N6 the room is also counted in bytes: when they run out first, the cut still gets its place', async () => {
+  const one = real();
+  await one.depositBatch(batch(1));
+  const body = String(one.posts[0].options.body).length;
+  for (const last of [0, undefined]) {
+    const t = real({ maxBytesPerWindow: body * 6 + 2 * 11_246 });
+    const n = Math.floor((body * 6 + 2 * 11_246) / body);
+    const cells = batch(n + 3).map((c, i, all) => ({ ...c, rank: i === all.length - 1 ? last : 2 }));
+    await t.depositBatch(last === undefined ? plain(cells) : cells);
+    assert.ok(t.posts.length < cells.length, 'control: not all fit');
+    assert.equal(ids(t).includes(box(cells.at(-1)!.peer)), last === 0);
+  }
+});
+
+test('N7 a second try takes a place that was planned: the cut still leaves, and a large cell doesn\'t cost it its place', async () => {
+  for (const [before, which] of [[0, 1], [4, 1], [0, 2], [4, 2]]) { // also in a second window, after one that was used up; the first letter, and a later one
+    let calls = 0;
+    const t = real({ maxPerWindow: 4, smallReserveCells: 1, fetch: async () => { if (calls++ === before + which - 1) throw new Error('gone'); return { status: 200 }; } });
+    if (before > 0) await t.depositBatch(batch(before));
+    t.clock.now += 60_000;
+    await t.depositBatch(batch(5).map((c, i) => ({ ...c, rank: i === 4 ? 0 : 2 })));
+    assert.deepEqual(ids(t).slice(before), which === 1 ? [box('1'), box('1'), box('2'), box('5')] : [box('1'), box('2'), box('2'), box('5')], `after ${before}, letter ${which}`);
+  }
+  const large = real({ maxPerWindow: 5 });
+  await large.depositBatch([{ ...cell('1', 8348), rank: 1 }, ...['2', '3', '4', '5', '6'].map((p) => ({ ...cell(p), rank: p === '6' ? 0 : 2 }))]);
+  assert.ok(ids(large).includes(box('6')));
+  assert.equal(large.posts.length, 5, 'and no room is left unused');
+  const behind = real({ maxPerWindow: 5 }); // the large one must leave before the cut in the same mailbox, and leaves only with the reserve after it
+  await behind.depositBatch([{ ...cell('1', 8348), rank: 1 }, { ...cell('1'), rank: 0 }, ...['2', '3', '4', '5'].map((p) => ({ ...cell(p), rank: 2 }))]);
+  assert.deepEqual([ids(behind).filter((x) => x === box('1')).length, behind.posts.length], [2, 5]);
 });

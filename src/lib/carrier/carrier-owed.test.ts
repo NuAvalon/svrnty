@@ -553,7 +553,7 @@ test('O9 a hook that THROWS, or PASSES ITS BOUND, leaves the counter owed: my ma
     assert.equal(b2.c.deliveryFaults().hooks, 1, 'counted');
     // What is sent meanwhile is recorded and waits too: a send, and a batch.
     await w.send(b2, 'sent while the counter is owed');
-    assert.deepEqual(await b2.c.sendEach([out(A, 'a batch while the counter is owed')]), [{ peer: A, seq: BigInt(3) }]);
+    assert.deepEqual(await b2.c.sendEach([out(A, 'a batch while the counter is owed')]), [{ peer: A, seq: BigInt(3), waits: true }]);
     // Visits before the wait is over: the hook is not asked, and nothing waiting is sealed.
     await b2.c.tick((w.t.now = t0 + 1_000));
     await b2.c.tick((w.t.now = t0 + RETRY_MS - 1));
@@ -583,7 +583,7 @@ test('O10 PUBLIC CALLS WHILE THE RUNNER IS BUSY in the hook: a send, a batch and
     const taking = w.give(answer);
     await until(() => b2.events.includes('g:asked:3'));
     const { seq } = await w.send(b2, 'sent while the hook runs');
-    assert.deepEqual(await b2.c.sendEach([out(A, 'a batch while the hook runs')]), [{ peer: A, seq: BigInt(3) }]);
+    assert.deepEqual(await b2.c.sendEach([out(A, 'a batch while the hook runs')]), [{ peer: A, seq: BigInt(3), waits: true }]);
     await b2.c.tick((w.t.now += 1_000));
     assert.deepEqual(b2.events.slice(at), ['take:3:end', 'g:asked:3', 'seal:marker'], 'the calls returned; only my marker was sealed while the hook was still running');
     assert.equal(await b2.c.hop(A, seq), 'queued');

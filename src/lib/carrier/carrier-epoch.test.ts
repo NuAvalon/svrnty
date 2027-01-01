@@ -1885,6 +1885,7 @@ test('E58 every body is delivered with its break counter, whatever this phone\'s
   const bond = (text: string, extra: { cut?: boolean; breakKind?: boolean; ref?: string } = {}) => a.c.send({ peer: B, kind: 'update', feature: 'bond', body: enc(text), ...extra });
   await w.send(a, 'another feature, sealed below my counter', { ref: 'k' });
   await bond('sealed below my counter', { ref: 'f' });
+  await w.pump(); // a cut leaves before what waits beside it, and nothing with a lower number is handed over after it
   await bond('a cut', { cut: true, breakKind: true, ref: 'c' });
   await w.pump();
   a.g = 3;

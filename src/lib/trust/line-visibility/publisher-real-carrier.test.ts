@@ -8,7 +8,10 @@ import { test } from 'node:test';
 import { CarrierRowUnreadableError, carrierRowId, createUpdateCarrier, memoryCarrierStore, memoryDeviceStore, type CarrierOutgoing, type PeerState, type SendOutcome } from '../../carrier/update-carrier';
 import { pairKeyId } from '../../carrier/update-seal';
 import { createVisibilitySettings } from './settings';
-import { decodeLineCell, encodeLineCell } from './wire';
+import { decodeLineCell, encodeLineCell, replaceableLineLetter } from './wire';
+import { createCarrierTransport } from '../../carrier/carrier-transport';
+import { unframeBody } from '../../carrier/body-frame';
+import { decodeInner } from '../../carrier/update-seal';
 import { wireLineVisibility } from './wiring';
 
 const PAIR = new Uint8Array(32).fill(9);
@@ -27,7 +30,9 @@ class StateStore {
   async save(s: unknown) { this.saved = s; this.log.push('save ' + JSON.stringify((s as { cutOwed?: string[] }).cutOwed ?? [])); }
 }
 
-async function phone(opts: { linked: number; book?: string[]; noKey?: Set<string>; litBonds?: boolean; gOf?: (peer: string) => Promise<number>; answer?: (outs: CarrierOutgoing[], a: SendOutcome[]) => SendOutcome[] }) {
+type Deposits = { peer: string; bytes: number }[];
+type Transport = Parameters<typeof createUpdateCarrier>[0]['transport'];
+async function phone(opts: { transport?: (t: { now: number }, deposits: Deposits) => Transport; linked: number; book?: string[]; noKey?: Set<string>; litBonds?: boolean; gOf?: (peer: string) => Promise<number>; answer?: (outs: CarrierOutgoing[], a: SendOutcome[]) => SendOutcome[] }) {
   const t = { now: 2_000_000_000_000 }; // a real date, so a stamp lit 15 days ago is a positive time
   const linked = Array.from({ length: opts.linked }, (_, i) => peerN(i));
   const deposits: { peer: string; bytes: number }[] = [];
@@ -36,7 +41,8 @@ async function phone(opts: { linked: number; book?: string[]; noKey?: Set<string
   const carrier = createUpdateCarrier({
     me: ME,
     keys: async (peer) => (opts.noKey?.has(peer) ? null : { current: { key: PAIR, passId: 'p1' }, others: [] }),
-    transport: {
+    replaceable: replaceableLineLetter, // as the app's host hands it in
+    transport: opts.transport?.(t, deposits) ?? {
       async depositBatch(cells) {
         for (const x of cells) deposits.push({ peer: x.peer, bytes: x.sealed.length });
         return cells.map((x) => ({ peer: x.peer, mailboxAck: true }));
@@ -76,7 +82,7 @@ async function phone(opts: { linked: number; book?: string[]; noKey?: Set<string
   });
   const block = wired.publisher.onRemoveOrBlock.bind(wired.publisher);
   const publisher = Object.assign(wired.publisher, { onRemoveOrBlock: (peer: string) => { blocked.add(peer); return block(peer); } });
-  return { t, linked, deposits, store, carrier, publisher, viewer: wired.viewer, handed, state, log, blocked };
+  return { t, linked, deposits, store, carrier, publisher, settings: wired.settings, viewer: wired.viewer, handed, state, log, blocked };
 }
 
 const peersOf = (d: { peer: string }[]) => [...new Set(d.map((x) => x.peer))].sort();
@@ -308,3 +314,149 @@ test('R15 a contact ended before the Block: the Block says the cut was NOT recor
   assert.equal(p.deposits.slice(mark).filter((d) => d.peer === B).length, 0, 'nothing posted to the ended contact');
 });
 
+
+// NEWEST REPLACES (nothing is held back on this phone; what never left makes way for what is true now).
+const linesFor = async (p: Awaited<ReturnType<typeof phone>>, peer: string) => (await p.store.getRow(ROW(peer)))!.out.flatMap((e) => {
+  const inner = decodeInner(Uint8Array.from(Buffer.from(e.inner, 'hex')))!;
+  return inner.feature === 'line' ? [{ waits: e.waited === true, ...decodeLineCell(unframeBody(inner.body)!) }] : [];
+});
+/** A mailbox that takes everything while `on`, and to which no request goes out while not. */
+const gate = (s: { on: boolean }) => (t: { now: number }, deposits: Deposits): Transport => ({
+  storedSize: (n) => n + 100,
+  async depositBatch(cells) {
+    if (s.on) for (const c of cells) deposits.push({ peer: c.peer, bytes: c.sealed.length });
+    return cells.map((c) => ({ peer: c.peer, mailboxAck: s.on, ...(s.on ? {} : { deferred: true, neverLeft: true, holdUntil: t.now + 60_000 }) }));
+  },
+});
+const bumpFrom = (p: Awaited<ReturnType<typeof phone>>, peer: string, e: number) => p.publisher.handleIncomingControl({
+  peer, seq: BigInt(e), g: 1, feature: 'line',
+  body: encodeLineCell({ v: 2, kind: 'delta', classId: 'T:x', fullEpoch: 1, chunkIndex: 0, chunkCount: 1, adds: [], removes: [], eBumps: [{ peer: ME, e }] }),
+});
+
+test('NR1 somebody is left out while a letter with lines waits for them: no line leaves, only a letter that says nothing', async () => {
+  const s = { on: false };
+  const p = await phone({ linked: 3, litBonds: true, transport: gate(s) });
+  await p.publisher.publish();
+  const F = p.linked[0];
+  assert.ok((await linesFor(p, F)).some((c) => c.waits && (c.adds?.length ?? 0) > 0), 'control: lines wait for them');
+  p.settings.setExcluded(F, true);
+  await p.publisher.publish();
+  const now = await linesFor(p, F);
+  assert.ok(now.length > 0 && now.every((c) => c.kind === 'filler' && c.waits));
+  assert.ok((await linesFor(p, p.linked[1])).some((c) => (c.adds?.length ?? 0) > 0), 'control: somebody else still gets lines');
+});
+
+test('NR2 a small change behind a waiting letter: the next look makes one full set for that friend, in the last place', async () => {
+  const s = { on: true };
+  const p = await phone({ linked: 2, litBonds: true, transport: gate(s) });
+  await p.publisher.publish();
+  const F = p.linked[0];
+  const st = (await p.store.getRow(ROW(F)))!;
+  for (const e of st.out) { e.waited = true; e.mailboxAck = false; } // as after a new pair key took the row over: the publisher isn't told
+  await p.store.putRow(ROW(F), st, Infinity);
+  s.on = false;
+  await p.publisher.publish();
+  const before = await linesFor(p, F);
+  assert.equal(before.at(-1)!.kind, 'delta', 'control: the second one is a small change');
+  p.t.now += 5000;
+  await p.publisher.publishDue(p.t.now);
+  const after = await linesFor(p, F);
+  assert.equal(after.length, before.length, 'no letter more');
+  assert.equal(after.at(-1)!.kind, 'full-chunk');
+  assert.ok(after.slice(0, -1).every((c) => c.kind === 'filler'));
+  const n = p.handed.length;
+  p.t.now += 5000;
+  await p.publisher.publishDue(p.t.now);
+  assert.equal(p.handed.length, n, 'and nothing more at the look after it');
+});
+
+test('NR5 while nothing can leave, twenty changes make no queue: every friend has the letters of one full set, the newest', async () => {
+  const s = { on: false };
+  const p = await phone({ linked: 3, litBonds: true, transport: gate(s) });
+  await p.publisher.publish();
+  const n = (await linesFor(p, p.linked[1])).length;
+  for (let e = 1; e <= 20; e++) await bumpFrom(p, p.linked[0], e);
+  for (const peer of p.linked) {
+    const lines = await linesFor(p, peer);
+    assert.equal(lines.length, n);
+    assert.ok(lines.every((c) => c.waits && c.kind === 'full-chunk'));
+    assert.equal(lines[0].fullEpoch, 21, 'the newest');
+  }
+});
+
+test('NR3 a letter that carried my new epoch is replaced by one that says nothing: the next set says it again, also after a restart', async () => {
+  const s = { on: false };
+  const p = await phone({ linked: 3, litBonds: true, transport: gate(s) });
+  await p.publisher.publish();
+  const F = p.linked[0];
+  await bumpFrom(p, F, 3);
+  p.settings.setExcluded(F, true);
+  await p.publisher.publish();
+  assert.ok((await linesFor(p, F)).every((c) => c.kind === 'filler'), 'control');
+  assert.deepEqual((p.state.saved as { epochUntold?: string[] }).epochUntold, [F], 'stored');
+  p.settings.setExcluded(F, false);
+  await p.publisher.publish();
+  assert.deepEqual((await linesFor(p, F)).at(-1)!.eBumps, [{ peer: F, e: 3 }]);
+});
+
+/** The app's own transport with the app's sizes and limits, over a relay that takes everything. */
+const STORED: Record<number, number> = { 348: 3050, 1180: 4530, 8348: 17274 };
+const appTransport = (t: { now: number }, deposits: { peer: string; bytes: number }[]) => createCarrierTransport({
+  routeFor: (peer) => ({ route: 'v2', mailboxId: `mbx2_${peer}` }), isLatched: async () => false,
+  sealForBox: (c) => new TextEncoder().encode('x'.repeat(STORED[c.sealed.length])), storedSize: (n) => STORED[n],
+  fetch: async (_url, o) => { deposits.push({ peer: JSON.parse(String(o.body)).mailbox_id.slice(5), bytes: String(o.body).length }); return { status: 200 }; },
+  relayBase: 'http://relay', now: () => t.now, count: () => {}, maxPerWindow: 96, maxBytesPerWindow: 524_288, windowMs: 60_000, postTimeoutMs: 5000,
+  callBudgetMs: 45_000, restMs: 900_000, holdMs: 30 * 86_400_000, smallSealedMax: 1180, smallBodyMaxBytes: 11_246, smallReserveCells: 10,
+});
+
+test('NR6 my Block: the posts leave in the usual order and all have one size, so the relay can\'t tell whom I blocked', async () => {
+  for (let z = 0; z < 10; z++) {
+    const p = await phone({ linked: 10, litBonds: true, transport: appTransport });
+    await p.publisher.publish();
+    p.t.now += 120_000;
+    const before = p.deposits.length;
+    await p.publisher.onRemoveOrBlock(p.linked[z]);
+    const posts = p.deposits.slice(before);
+    assert.deepEqual(posts.map((d) => d.peer), p.linked, `friend ${z}`);
+    assert.equal(new Set(posts.map((d) => d.bytes)).size, 1);
+  }
+});
+
+for (const [friends, online] of [[10, true], [10, false], [40, false]] as const) {
+  test(`NR4 a friend's app changes something every second, ${friends} friends ${online ? 'online' : 'offline'}: my message and my Block leave in the next window`, async (tt) => {
+    const p = await phone({ linked: friends, litBonds: true, transport: appTransport });
+    await p.publisher.publish();
+    p.t.now += 120_000;
+    await p.carrier.tick(p.t.now);
+    const [X, F, Z] = p.linked;
+    let mine = { seq: '', at: 0, after: -1 };
+    const cut = { seq: '', at: 0, after: -1 };
+    let most = 0;
+    for (let sec = 1; sec <= 140; sec++) {
+      p.t.now += 1000;
+      await bumpFrom(p, X, sec);
+      if (sec === 20) {
+        const [said] = await p.carrier.sendEach([{ peer: F, kind: 'letter', feature: 'know', body: new Uint8Array(40) }]);
+        mine = { seq: String((said as { seq: bigint }).seq), at: p.t.now, after: -1 };
+      }
+      if (sec === 70) {
+        cut.at = p.t.now;
+        await p.publisher.onRemoveOrBlock(Z);
+        cut.seq = (await p.store.getRow(ROW(Z)))!.out.find((e) => decodeInner(Uint8Array.from(Buffer.from(e.inner, 'hex')))!.cut)!.seq;
+      }
+      if (sec % 5 === 0) { await p.carrier.tick(p.t.now); await p.publisher.publishDue(p.t.now); }
+      for (const peer of p.linked) {
+        const st = (await p.store.getRow(ROW(peer)))!;
+        for (const [who, x] of [[F, mine], [Z, cut]] as const) {
+          if (peer === who && x.seq && x.after < 0 && st.out.find((e) => e.seq === x.seq)?.mailboxAck !== false) x.after = p.t.now - x.at;
+        }
+        most = Math.max(most, st.out.filter((e) => !e.mailboxAck).length);
+        if (online && st.out.some((e) => e.mailboxAck)) { st.out = st.out.filter((e) => !e.mailboxAck); await p.store.putRow(ROW(peer), st, 0); }
+      }
+    }
+    tt.diagnostic(`my message ${mine.after} ms, my Block ${cut.after} ms, most letters waiting for one friend ${most}`);
+    assert.ok(mine.after >= 0 && mine.after <= 65_000, `my message: ${mine.after} ms`);
+    assert.ok(cut.after >= 0 && cut.after <= 65_000, `my Block: ${cut.after} ms`);
+    assert.ok(most <= 6, `waiting for one friend: ${most}`);
+  });
+}

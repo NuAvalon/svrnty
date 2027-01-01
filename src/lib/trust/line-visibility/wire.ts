@@ -216,3 +216,13 @@ export function decodeLineCell(bytes: Uint8Array): LineCellPayload {
 export function encodeFillerCell(): Uint8Array {
   return packCell({ v: 2, kind: 'filler', classId: '', fullEpoch: 0, chunkIndex: 0, chunkCount: 1 });
 }
+
+/**
+ * The carrier's question about a letter that waits on this phone (CarrierDeps.replaceable): a set, a small change and a filler may make way for
+ * a newer set, and the filler stands in for one with no successor. A cut and an ask for a full set are said once, so they always go.
+ */
+export function replaceableLineLetter(feature: string, body: Uint8Array): Uint8Array | null {
+  if (feature !== 'line') return null;
+  const cell = decodeLineCell(body);
+  return cell.cut || cell.kind === 'resync-req' ? null : encodeFillerCell();
+}
