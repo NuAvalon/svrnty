@@ -491,7 +491,7 @@ test('T7+ the set-aside name is written in one place of the app, so no backup, e
   const files = (readdirSync('src', { recursive: true }) as string[]).filter((f) => /\.(ts|tsx)$/.test(f) && !/\.test\./.test(f));
   assert.ok(files.length > 200, 'control: the whole app was walked');
   const named = files.filter((f) => /set_aside/.test(readFileSync(`src/${f}`, 'utf8')));
-  assert.deepEqual(named, ['lib/identity/client-store.ts']);
+  assert.deepEqual(named.sort(), ['lib/identity/client-store.ts', 'lib/identity/sealed-stores.ts'], 'the second only says what is stored: its test T7');
   assert.equal(readFileSync('src/lib/identity/client-store.ts', 'utf8').split('set_aside:').length - 1, 1);
 });
 
