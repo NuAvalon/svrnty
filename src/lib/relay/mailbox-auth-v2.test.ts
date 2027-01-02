@@ -354,6 +354,29 @@ test('N1b replay with an explicit clock: refused anywhere inside the freshness w
   assert.equal(await verifyOwnerRequestV2(asReq(h), 'poll', id, T + 30_000), false, 'replay 30 s later, still inside the 60 s window');
 });
 
+test('N1c a used request stays used through the last millisecond at which it is still fresh (59,999 / 60,000 / 60,001 ms)', async () => {
+  const id = deriveMailboxIdV2(A);
+  const T = 1_800_000_000_000;
+  const at = (h: Record<string, string>, now: number) => verifyOwnerRequestV2(asReq(h), 'poll', id, now);
+  for (const late of [59_999, 60_000, 60_001]) {
+    const used = pollHeaders(A, T);
+    assert.equal(await at(used, T), true, 'first use');
+    assert.equal(await at(used, T + late), false, `its replay at ${late} ms`);
+  }
+  // Controls: an UNUSED request is still accepted at 60,000 ms (so there the refusal above comes from the memory, not from its age), and not after.
+  assert.equal(await at(pollHeaders(A, T), T + 60_000), true, 'unused, at 60,000 ms');
+  assert.equal(await at(pollHeaders(A, T), T + 60_001), false, 'unused, at 60,001 ms: too old');
+});
+
+test('N1d a replay stops BEFORE both signature checks (the seen-check comes first in the verifier)', () => {
+  // The outcome can't show this: the claim at the end refuses a replay too, only after two full signature checks.
+  const src = readFileSync(join(process.cwd(), 'src/lib/relay/mailbox-auth-v2.ts'), 'utf8');
+  const body = src.slice(src.indexOf('export async function verifyOwnerRequestV2('));
+  const seen = body.indexOf('if (isOwnerNonceSeen(mailboxId, b.nonce, now)) return false;');
+  assert.ok(seen > 0 && seen < body.indexOf('ed25519.verify(') && seen < body.indexOf('ml_dsa87.verify('));
+  assert.ok(body.indexOf('claimOwnerNonce(') > body.indexOf('ml_dsa87.verify('), 'and the nonce is recorded only after both');
+});
+
 test('N2 the same nonce on a DIFFERENT mailbox is not a replay of the first; each one alone is still one-time', async () => {
   const idA = deriveMailboxIdV2(A);
   const idB = deriveMailboxIdV2(B);

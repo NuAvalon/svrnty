@@ -30,7 +30,7 @@ import { bytesToHex, concatBytes, randomBytes } from '@noble/hashes/utils.js';
 import { canonicalize } from '@/lib/format/canonical';
 import { lpBin, lpStr, u64be } from '@/lib/crypto/lp-tlv';
 import { mailboxConfig } from './mailbox-config';
-import { claimOwnerNonce } from './owner-replay-cache';
+import { claimOwnerNonce, isOwnerNonceSeen } from './owner-replay-cache';
 
 export const DOMAIN_MAILBOX_ID_V2 = 'svrnty:mailbox-id:v2';
 export const DOMAIN_MAILBOX_OWNER_V2 = 'svrnty:mailbox-owner:v2';
@@ -198,12 +198,14 @@ export async function verifyOwnerRequestV2(
     // (2) the presented key must derive THIS mailbox id.
     const pub = { edPublicKey: b.ed_pub, dsaPublicKey: b.dsa_pub };
     if (deriveMailboxIdV2(pub) !== mailboxId) return false;
+    // (2b) one-time use, as in v1: an already-used (mailbox, nonce) is refused before the two costly signature checks below.
+    if (isOwnerNonceSeen(mailboxId, b.nonce, now)) return false;
     // (3) possession of BOTH halves over exactly this request, under the op.
     const msg = ownerSignedMessageV2(op, mailboxId, b.nonce, b.ts, envelopeIds);
     if (!ed25519.verify(b.sig, msg, pub.edPublicKey)) return false;
     if (!ml_dsa87.verify(b.pq_sig, msg, pub.dsaPublicKey)) return false;
     // (4) ONE use: claim the nonce AFTER both signatures, so a stranger (the id and the keys are public) cannot fill the cache. Same
-    // expiry as v1: the end of the freshness window. A replay, in any op, on this mailbox, is refused here.
+    // expiry as v1: the last millisecond of the freshness window. A replay, in any op, on this mailbox, is refused at (2b); this claim checks it again.
     return claimOwnerNonce(mailboxId, b.nonce, b.ts + mailboxConfig().ownerAuthWindowMs, now);
   } catch {
     return false;
