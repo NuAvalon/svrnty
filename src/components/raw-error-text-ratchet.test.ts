@@ -1,6 +1,6 @@
 // src/components/raw-error-text-ratchet.test.ts
 // A ratchet on the code-only copy rule: a screen sentence is chosen by a code, and an error's own text is never shown. This test counts the lines under
-// src/components and app/ that read an error's own text — its `.message`, or any of the other ways the text can reach the screen: String(x), `${x}`, x + "",
+// src/components and app/ that read an error's own text — its `.message`, or any of the other ways the text can reach the screen: String(x), `${x}`, a string literal joined to x with +,
 // x.toString(), x.stack, x.cause, or the bare error handed to a state setter like setError(err) — per file, and holds that count against a baseline.
 //   - The count can only go down. A NEW such line, in an old file or a new one, fails. A removed line fails too until the baseline is lowered in the same change,
 //     so the baseline is always exact and a stale number never leaves room for a new site to hide.
@@ -28,7 +28,7 @@ export function stripComments(src: string): string {
 /** The 1-based lines that read an error's own text:
  *  - `<caught variable>.message` (also `?.` and `!.`), a cast `(x as Error|any|unknown).message`, `const { message } = <caught variable>`, or `x instanceof Error ? x.message : ...`.
  *    Here a caught variable is a common name or any name bound by a catch clause or a .catch callback in the same file.
- *  - the other ways the text can reach the screen: `String(x)`, a bare `` `${x}` `` interpolation, `x + ""` (either order), `x.toString()`, `x.stack`, `x.cause`,
+ *  - the other ways the text can reach the screen: `String(x)`, a bare `` `${x}` `` interpolation, a string literal joined to x with `+` (either order — "Failed: " + err as much as err + ""), `x.toString()`, `x.stack`, `x.cause`,
  *    or the bare error handed to a state setter (`setX(err)`). These wider forms count only for a name PROVEN to be an error — bound by a catch clause or a .catch
  *    callback in the same file — never for a common name alone: a non-error value can wear one of those names (a typed sentence returned as `error`, say), and the
  *    wider forms are ordinary operations on ordinary values, so a name-only rule would count lines that show no error's text at all. */
@@ -49,8 +49,8 @@ export function rawErrorTextLines(source: string): number[] {
     wide.push(
       new RegExp(`\\bString\\(\\s*(${palt})\\b`),
       new RegExp(`\\$\\{\\s*(${palt})\\s*\\}`),
-      new RegExp(`(^|[^\\w$.])(${palt})\\s*\\+\\s*(""|'')`),
-      new RegExp(`(""|'')\\s*\\+\\s*(${palt})\\b`),
+      new RegExp(`(^|[^\\w$.])(${palt})\\s*\\+\\s*("([^"\\\\]|\\\\.)*"|'([^'\\\\]|\\\\.)*')`),
+      new RegExp(`("([^"\\\\]|\\\\.)*"|'([^'\\\\]|\\\\.)*')\\s*\\+\\s*(${palt})(?![\\w$.?])`),
       new RegExp(`(^|[^\\w$.])(${palt})[?!]?\\.toString\\(\\s*\\)`),
       new RegExp(`(^|[^\\w$.])(${palt})[?!]?\\.stack\\b`),
       new RegExp(`(^|[^\\w$.])(${palt})[?!]?\\.cause\\b`),
@@ -180,6 +180,11 @@ test('RT6 the wider forms count for a catch-bound name, and the neighbours do no
   assert.equal(flagged("try {} catch (err) {\n  setError(`${err}`);\n}"), 1, 'a bare template interpolation');
   assert.equal(flagged('try {} catch (err) {\n  setError(err + "");\n}'), 1, 'x + ""');
   assert.equal(flagged('try {} catch (err) {\n  setError("" + err);\n}'), 1, '"" + x');
+  assert.equal(flagged('try {} catch (err) {\n  setError("Failed: " + err);\n}'), 1, '"..." + x — a sentence joined to the error');
+  assert.equal(flagged("try {} catch (err) {\n  setError(err + ' failed');\n}"), 1, "x + '...' — the error joined to a trailing sentence");
+  assert.equal(flagged("try {} catch (err) {\n  log('tag: ' + errorTag(err));\n}"), 0, 'a literal joined to errorTag(err) — the operand is a call, not the error');
+  assert.equal(flagged("try {} catch (err) {\n  log('code: ' + err.code);\n}"), 0, 'a literal joined to err.code — a branchable code, not the text');
+  assert.equal(flagged("try {} catch (err) {\n  setError(note + err);\n}"), 0, 'joined to a non-literal is none of the forms');
   assert.equal(flagged("try {} catch (err) {\n  setError(err.toString());\n}"), 1, 'x.toString()');
   assert.equal(flagged("try {} catch (err) {\n  console.error(err.stack);\n}"), 1, 'x.stack, even in a log');
   assert.equal(flagged("try {} catch (err) {\n  setError(err.cause);\n}"), 1, 'x.cause');
@@ -214,7 +219,8 @@ test('RT7 each wider form turns the check red when planted in a tree, and the ne
     const forms: Array<[string, string]> = [
       ['String(x)', "try {} catch (err) {\n  setError(String(err));\n}\n"],
       ['template', "try {} catch (err) {\n  setError(`${err}`);\n}\n"],
-      ['x + ""', 'try {} catch (err) {\n  setError(err + "");\n}\n'],
+      ['"..." + x', 'try {} catch (err) {\n  setError("Failed: " + err);\n}\n'],
+      ['x + "..."', "try {} catch (err) {\n  setError(err + ' failed');\n}\n"],
       ['x.toString()', "try {} catch (err) {\n  setError(err.toString());\n}\n"],
       ['x.stack', "try {} catch (err) {\n  console.error(err.stack);\n}\n"],
       ['x.cause', "try {} catch (err) {\n  setError(err.cause);\n}\n"],
@@ -222,12 +228,14 @@ test('RT7 each wider form turns the check red when planted in a tree, and the ne
     ];
     for (const [label, body] of forms) {
       put('src/components/P.tsx', body);
-      assert.deepEqual(checkTree(root, bf).grew, ['src/components/P.tsx: 1 > baseline 0'], `planted ${label} turns the check red`);
+      put('app/P2.tsx', body);
+      assert.deepEqual(checkTree(root, bf).grew, ['app/P2.tsx: 1 > baseline 0', 'src/components/P.tsx: 1 > baseline 0'], `planted ${label} turns the check red in both scopes`);
       put('src/components/P.tsx', "setError(typedSentence);\n");
+      put('app/P2.tsx', "setError(typedSentence);\n");
       assert.deepEqual(checkTree(root, bf), { grew: [], shrank: [] }, `clean again once the ${label} line is gone`);
     }
     put('app/P2.tsx', "p.catch((reason) => setError(reason));\n");
-    assert.deepEqual(checkTree(root, bf).grew, ['app/P2.tsx: 1 > baseline 0'], 'a planted line in app/ turns the check red too');
+    assert.deepEqual(checkTree(root, bf).grew, ['app/P2.tsx: 1 > baseline 0'], 'a planted .catch-callback line in app/ turns the check red too');
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
 
