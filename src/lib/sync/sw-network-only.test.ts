@@ -200,6 +200,7 @@ test('N8 Cache-Control: no-store is set on every /api/ answer in ONE place, next
   assert.doesNotMatch(mw, /no-store/, 'middleware does not set it (it never sees api/relay)');
 });
 
+// N9's limit: it finds a route's own header only in the spelling 'Cache-Control': '...' inside a route.ts. One set with headers.set(...), in double quotes or through a helper passes unseen (none does today).
 test('N9 a route that sends its own Cache-Control keeps it: a header from next.config REPLACES the route\'s, so each such route has its own rule with the same value AFTER the /api/ rule (the live stream\'s no-transform keeps it uncompressed)', async () => {
   const { default: config } = await import('../../../next.config');
   const rules = await config.headers!();
