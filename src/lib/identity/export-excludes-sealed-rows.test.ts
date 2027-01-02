@@ -38,7 +38,7 @@ const exportAllBody = (): string => {
 /** The vault payload block: from the trust-graph object to the call that packs it. */
 const payloadBlock = (): string => {
   const i = dialog.indexOf('const trustGraph = {');
-  const j = dialog.indexOf('await packVault(contents, password)');
+  const j = dialog.indexOf('await packVault(contents, password, ctl.signal)');
   assert.ok(i >= 0 && j > i, 'the payload block markers exist, in order');
   const block = dialog.slice(i, j);
   assert.ok(block.includes('edges:') && block.includes('contacts: backup.contacts'), 'the slice is the real payload block, not an empty or partial one');

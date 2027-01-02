@@ -4,7 +4,7 @@ import { test, before } from 'node:test';
 import { readFileSync } from 'node:fs';
 import assert from 'node:assert/strict';
 import { sealWithPassword } from '@/lib/crypto/password-envelope';
-import { Argon2StartTimeout } from '@/lib/crypto/kdf-offthread';
+import { Argon2StartTimeout, DeriveCancelled } from '@/lib/crypto/kdf-offthread';
 import { MAX_FILE_CHARS, contactBookFile, ContactBookTooLarge } from './book-import';
 import { ownFileBook } from './own-file-export';
 import { SEALED_BOOK_MESSAGES, SealedBookRefused, looksSealed, openSealedBook, sealedFailureMessage, namesDifferentOwner, splitMissingKeys, splitUnbindable } from './sealed-book-import';
@@ -37,6 +37,13 @@ test('B1b the worker that opens it never started: that is said, and not that the
   const silent = async () => { throw new Argon2StartTimeout(); };
   assert.equal(await refused(openSealedBook(sealed, PW, MAX_FILE_CHARS, silent as never)), 'not-started');
   assert.equal(sealedFailureMessage(new SealedBookRefused('not-started')), "Nothing was imported. The part of the app that opens the file didn't start. Close the app, open it again, and try once more.");
+});
+
+test('B1c the window was closed while it was opened: the cancel goes through as itself, never as a word about the file, and the signal reaches the opener', async () => {
+  const c = new AbortController(); let got: unknown = null;
+  const ended = async (_e: unknown, _p: string, signal?: AbortSignal) => { got = signal; throw new DeriveCancelled(); };
+  await assert.rejects(openSealedBook(sealed, PW, undefined, ended as never, c.signal), DeriveCancelled);
+  assert.equal(got, c.signal);
 });
 
 test('B2 the right password opens it to the exact plaintext, and the same parser reads it (entries and the named owner)', async () => {
@@ -118,7 +125,7 @@ const handler = (() => {
 })();
 
 test('B8 the screen opens a sealed file with the default cap, reads it with the one parser, and never renders a value from the file', () => {
-  assert.match(handler, /openSealedBook\(importData, importPassword\)/, 'the default cap: no third argument');
+  assert.match(handler, /openSealedBook\(importData, importPassword, undefined, undefined, ctl\.signal\)/, 'the default cap and the real opener: nothing given for either');
   assert.match(handler, /contactBookFile\(await openSealedBook\(/, 'the plaintext goes to the same parser a plain paste uses');
   assert.match(handler, /namesDifferentOwner\(file\.owner, fingerprint\)/, 'the owner is only compared');
   assert.match(handler, /splitMissingKeys\(summary\.failed\)/, 'keyless rows are counted, not named');

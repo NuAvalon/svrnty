@@ -1,7 +1,7 @@
 // src/components/SecureImportExportDialogs.tsx
 "use client";
 
-import React, { useState } from 'react';
+import React, { useRef, useState } from 'react';
 import {
   Dialog, DialogContent, DialogDescription, DialogHeader,
   DialogTitle, DialogFooter
@@ -47,6 +47,8 @@ export function SecureExportDialog({
   onExportComplete
 }: SecureExportDialogProps) {
   const [loading, setLoading] = useState(false);
+  const round = useRef(0); // one for each time the dialog was closed
+  const work = useRef<AbortController | null>(null); // what is being sealed or opened: closing the dialog ends it
   const [error, setError] = useState<string | null>(null);
   const [includePublicKeys, setIncludePublicKeys] = useState(true);
   // CUR-4: password protection is REQUIRED — no plaintext contacts export.
@@ -59,7 +61,11 @@ export function SecureExportDialog({
   const handleExport = async () => {
     if (!identityFingerprint) return;
 
+    const mine = round.current;
+    const here = () => round.current === mine;
     try {
+      const ctl = new AbortController();
+      work.current = ctl;
       setLoading(true);
       setError(null);
       setFileNote(null);
@@ -80,7 +86,8 @@ export function SecureExportDialog({
 
       // Encrypt with AES-256-GCM, the key derived from the password with Argon2id (the one derivation path, kdf.ts). Older exports used a weaker password
       // method; those files are still READ (openWithPassword) and never written.
-      const sealed = await sealWithPassword(new TextEncoder().encode(json), password);
+      const sealed = await sealWithPassword(new TextEncoder().encode(json), password, ctl.signal);
+      if (!here()) return; // closed meanwhile: no file
       result = JSON.stringify({ encrypted: true, ...sealed });
       method = 'AES-256-GCM';
 
@@ -93,10 +100,11 @@ export function SecureExportDialog({
       }
 
     } catch (err) {
+      if (!here()) return; // closed: a cancelled export is no failure
       console.error('Error exporting contacts:', errorTag(err));
       setError(exportFailureMessage(err));
     } finally {
-      setLoading(false);
+      if (here()) { work.current = null; setLoading(false); }
     }
   };
 
@@ -122,6 +130,10 @@ export function SecureExportDialog({
   };
 
   const handleClose = () => {
+    round.current++;
+    work.current?.abort();
+    work.current = null;
+    setLoading(false);
     setExportedData(null);
     setFileNote(null);
     setExportComplete(false);
@@ -276,6 +288,8 @@ export function PrivateKeyExportDialog({
   identityFingerprint,
 }: PrivateKeyExportDialogProps) {
   const [loading, setLoading] = useState(false);
+  const round = useRef(0); // one for each time the dialog was closed
+  const work = useRef<AbortController | null>(null); // what is being sealed or opened: closing the dialog ends it
   const [error, setError] = useState<string | null>(null);
   const [password, setPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
@@ -288,7 +302,11 @@ export function PrivateKeyExportDialog({
   const handleExport = async () => {
     if (!identityFingerprint || !passwordValid || !passwordsMatch) return;
 
+    const mine = round.current;
+    const here = () => round.current === mine;
     try {
+      const ctl = new AbortController();
+      work.current = ctl;
       setLoading(true);
       setError(null);
 
@@ -307,7 +325,8 @@ export function PrivateKeyExportDialog({
         pq_keys: pqKeys || undefined,
         exported_at: new Date().toISOString(),
       });
-      const sealed = await sealWithPassword(new TextEncoder().encode(payload), password);
+      const sealed = await sealWithPassword(new TextEncoder().encode(payload), password, ctl.signal);
+      if (!here()) return; // closed meanwhile: no file with a key in it. No wait between this and the download
 
       const exportFile = JSON.stringify({
         version: '1.0',
@@ -329,14 +348,19 @@ export function PrivateKeyExportDialog({
 
       setExportComplete(true);
     } catch (err) {
+      if (!here()) return; // closed: a cancelled export is no failure
       console.error('Key export error:', errorTag(err));
       setError(keyExportFailureMessage(err));
     } finally {
-      setLoading(false);
+      if (here()) { work.current = null; setLoading(false); }
     }
   };
 
   const handleClose = () => {
+    round.current++;
+    work.current?.abort();
+    work.current = null;
+    setLoading(false);
     setPassword('');
     setConfirmPassword('');
     setExportComplete(false);
@@ -470,6 +494,8 @@ export function SecureImportDialog({
   onImportComplete
 }: SecureImportDialogProps) {
   const [loading, setLoading] = useState(false);
+  const round = useRef(0); // one for each time the dialog was closed
+  const work = useRef<AbortController | null>(null); // what is being sealed or opened: closing the dialog ends it
   const [error, setError] = useState<string | null>(null);
   const [importData, setImportData] = useState('');
   const [password, setPassword] = useState('');
@@ -492,7 +518,11 @@ export function SecureImportDialog({
   const handleImport = async () => {
     if (!identityFingerprint || !importData) return;
 
+    const mine = round.current;
+    const here = () => round.current === mine;
     try {
+      const ctl = new AbortController();
+      work.current = ctl;
       setLoading(true);
       setError(null);
 
@@ -507,7 +537,7 @@ export function SecureImportDialog({
           throw new ContactIoRefused('import-password-required');
         }
         // Decrypt: the file's own tag picks the derivation (Argon2id, or the older method for files already held)
-        const opened = await openWithPassword(parsed, password);
+        const opened = await openWithPassword(parsed, password, ctl.signal);
         contactsJson = new TextDecoder().decode(opened.plaintext);
         legacyOpened = opened.legacy;
       } else {
@@ -517,6 +547,7 @@ export function SecureImportDialog({
       const exportData = JSON.parse(contactsJson);
       const contacts = exportData.contacts || [];
 
+      if (!here()) return; // closed before the first write: nothing is written
       // Import contacts into IndexedDB
       let count = 0;
       for (const contact of contacts) {
@@ -539,16 +570,21 @@ export function SecureImportDialog({
       }
 
     } catch (err) {
+      if (!here()) return; // closed: a cancelled import is no failure
       console.error('Error importing contacts:', errorTag(err));
       const view = importFailureView(err);                              // the sentence and the password prompt both come from the error's type/code
       if (view.needsPassword) setNeedsPassword(true);
       setError(view.message);
     } finally {
-      setLoading(false);
+      if (here()) { work.current = null; setLoading(false); }
     }
   };
 
   const handleClose = () => {
+    round.current++;
+    work.current?.abort();
+    work.current = null;
+    setLoading(false);
     setImportData('');
     setPassword('');
     setOverwrite(false);

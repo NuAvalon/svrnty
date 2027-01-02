@@ -75,14 +75,14 @@ export const isV5File = (data: ArrayBuffer): boolean =>
   data.byteLength >= MAGIC_V5.length && equalBytes(new Uint8Array(data, 0, MAGIC_V5.length), MAGIC_V5);
 
 /** Make the file. `body` is what the list in vault-v5-body.ts lets in. Without a file key or an envelope there is no file. */
-export async function packV5(body: unknown, envelope: KeyVault, password: string, fileKey: Uint8Array): Promise<ArrayBuffer> {
+export async function packV5(body: unknown, envelope: KeyVault, password: string, fileKey: Uint8Array, signal?: AbortSignal): Promise<ArrayBuffer> {
   assertPassphraseStrength(password);
   checkFileKey(fileKey);
   if (!isKeyVaultLike(envelope)) throw new TypeError('Expected a recovery envelope');
   const kdf = defaultArgon2Params(randomBytes(SALT_LENGTH));
   const k = randomBytes(K_LEN);
   try {
-    const passwordKey = await deriveKeyArgon2idOffThread(password, fromBase64(kdf.salt), kdf);
+    const passwordKey = await deriveKeyArgon2idOffThread(password, fromBase64(kdf.salt), kdf, undefined, undefined, signal);
     const pwIv = randomBytes(IV_LENGTH);
     let sealedForPassword: Uint8Array;
     try { sealedForPassword = await aesGcmEncrypt(passwordKey, pwIv, k, passwordAad(kdf)); } finally { passwordKey.fill(0); }

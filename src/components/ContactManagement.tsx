@@ -328,6 +328,10 @@ export function ContactManagement({ identity, onContactsChange, onOpenChat, onSe
   const [importNote, setImportNote] = useState<string | null>(null);
   const [exportNote, setExportNote] = useState<string | null>(null);
   const [importPassword, setImportPassword] = useState('');
+  const [importWriting, setImportWriting] = useState(false); // contacts are being written: half a book is worse than waiting, so Cancel is off until it ends
+  const importWritingNow = useRef(false); // the same, known at once: the state shows a moment later
+  const importRound = useRef(0); // one for each time the import window was closed
+  const importWork = useRef<AbortController | null>(null); // the file being opened: closing the window ends it
   // A pasted password-sealed export (what "Export Contacts" writes) asks for its password; a plain paste does not.
   const importSealed = React.useMemo(() => looksSealed(importData), [importData]);
   const [exchangePackage, setExchangePackage] = useState('');
@@ -1119,12 +1123,26 @@ export function ContactManagement({ identity, onContactsChange, onOpenChat, onSe
     }
   };
 
+  const closeImport = () => {
+    if (importWritingNow.current) return;
+    importRound.current++;
+    if (importWork.current) { importWork.current.abort(); importWork.current = null; setLoading(false); }
+    setShowImportDialog(false);
+    setImportNote(null);
+    setImportPassword('');
+  };
+
   const handleImportContacts = async () => {
     if (!fingerprint || !importData) return;
     if (importSealed && !importPassword) return;
+    const mine = importRound.current;
+    const here = () => importRound.current === mine;
+    const ctl = new AbortController();
+    importWork.current = ctl;
+    setLoading(true);
     try {
       await assertBookOpens(fingerprint); // the whole book must open before a write (a row that doesn't could be a blocked person's)
-      setLoading(true);
+      if (!here()) return;
       setImportError(null);
       setImportNote(null);
       let entries: unknown[];
@@ -1135,7 +1153,7 @@ export function ContactManagement({ identity, onContactsChange, onOpenChat, onSe
       if (importSealed) {
         // Open the sealed file, then hand its plaintext to the same parser and importer a plain paste uses (caps, unverified, the store's own checks).
         try {
-          const file = contactBookFile(await openSealedBook(importData, importPassword));
+          const file = contactBookFile(await openSealedBook(importData, importPassword, undefined, undefined, ctl.signal));
           // Rows exported without their post-quantum keys can never bind to their fingerprint: counted with the keyless rows, not tried.
           const split = splitUnbindable(file.entries);
           ({ blocked: marked, open: entries } = splitBlocked(split.attempt, file.entries));
@@ -1143,12 +1161,16 @@ export function ContactManagement({ identity, onContactsChange, onOpenChat, onSe
           unbindable = split.unbindable;
           differentOwner = namesDifferentOwner(file.owner, fingerprint);
         } catch (err) {
+          if (!here()) return; // closed: a cancelled import is no failure
           setImportError(err instanceof ContactBookTooLarge ? SEALED_BOOK_MESSAGES.tooLarge : sealedFailureMessage(err));
           return;
         }
       } else {
         entries = contactBookEntries(importData);
       }
+      if (!here()) return; // closed before the first write: nothing is written
+      importWritingNow.current = true;
+      setImportWriting(true);
       // The contacts a SEALED file marks as blocked come back blocked, and first (own-file-blocks.ts). For a plain paste nothing about blocking is read: `marked` stays empty.
       const shut = markedInFile > 0 ? await importBlockedInto(fingerprint, marked, markedInFile) : null;
       // A file carries identity only: book-import builds each contact field by field, always 'unverified', and the store still checks every binding.
@@ -1186,10 +1208,11 @@ export function ContactManagement({ identity, onContactsChange, onOpenChat, onSe
       setImportPassword('');
       setShowImportDialog(false);
     } catch (err) {
+      if (!here()) return;
       if (!(err instanceof ContactBookTooLarge || err instanceof SyntaxError || err instanceof UnreadableContactRows)) console.error('Contact import failed:', errorTag(err));
       setImportError(plainPasteFailureMessage(err));
     } finally {
-      setLoading(false);
+      if (here()) { importWork.current = null; importWritingNow.current = false; setImportWriting(false); setLoading(false); }
     }
   };
 
@@ -2419,7 +2442,7 @@ export function ContactManagement({ identity, onContactsChange, onOpenChat, onSe
         />
 
         {/* Import */}
-        <Dialog open={showImportDialog} onOpenChange={(open) => { setShowImportDialog(open); if (!open) { setImportNote(null); setImportPassword(''); } }}>
+        <Dialog open={showImportDialog} onOpenChange={(open) => { if (open) setShowImportDialog(true); else closeImport(); }}>
           <DialogContent className="sm:max-w-md">
             <DialogHeader>
               <DialogTitle>Import Contacts</DialogTitle>
@@ -2439,7 +2462,7 @@ export function ContactManagement({ identity, onContactsChange, onOpenChat, onSe
               </div>
             )}
             <DialogFooter>
-              <Button variant="outline" onClick={() => setShowImportDialog(false)}>Cancel</Button>
+              <Button variant="outline" onClick={closeImport} disabled={importWriting}>Cancel</Button>
               <Button onClick={handleImportContacts} disabled={loading || !importData || (importSealed && !importPassword)}>
                 {loading ? <><RefreshCw className="h-4 w-4 mr-2 animate-spin" />Importing...</> : <><Upload className="h-4 w-4 mr-2" />Import</>}
               </Button>

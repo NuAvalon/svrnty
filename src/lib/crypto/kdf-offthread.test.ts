@@ -8,7 +8,7 @@ import { join, dirname, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { deriveKeyArgon2id, ARGON2_MAX_MEMORY_COST, ARGON2_MAX_TIME_COST } from './kdf';
 import { handleArgon2Request, ARGON2_BAD_REQUEST, ARGON2_FAILED, type Argon2Response } from './argon2-worker-core';
-import { Argon2StartTimeout, START_TICKS, START_TRIES, deriveKeyArgon2idOffThread, type Argon2WorkerLike } from './kdf-offthread';
+import { Argon2StartTimeout, DeriveCancelled, START_TICKS, START_TRIES, deriveKeyArgon2idOffThread, type Argon2WorkerLike } from './kdf-offthread';
 
 const hex = (u: Uint8Array) => Buffer.from(u).toString('hex');
 const PASS = 'pass-phrase-123';
@@ -295,6 +295,60 @@ test('S7 the limit counts ticks of the page, one second each, never the clock: a
 // ---------- the freeze cannot come back by a side door ----------
 const SRC = join(dirname(fileURLToPath(import.meta.url)), '..', '..'); // src/
 const walk = (d: string): string[] => readdirSync(d).flatMap((n) => { const p = join(d, n); return statSync(p).isDirectory() ? walk(p) : [p]; });
+
+// ---------- cancelled by the caller ----------
+const cancelled = (o: { key?: string; err?: unknown }) => { assert.ok(o.err instanceof DeriveCancelled, `the typed error, got ${String(o.err)}`); assert.equal(o.key, undefined); };
+
+test('C1 cancelled while it derives: the worker is ended at once, the answer is DeriveCancelled, and a key that comes later is not listened to', async () => {
+  const t = handTicker(); const c = new AbortController(); let answer = () => {};
+  const slow = fakeWorker((d, reply) => { answer = () => realLogic(d, reply); });
+  const o = outcome(deriveKeyArgon2idOffThread(PASS, SALT, P1, () => slow.w, t.every, c.signal));
+  await t.run(3);
+  assert.equal(slow.log.posted.length, 1, 'it was asked'); assert.deepEqual(o, {});
+  c.abort(); assert.equal(slow.log.terminated, 1, 'ended in the same moment');
+  await t.run(1); cancelled(o);
+  answer(); await t.run(2); cancelled(o);
+  assert.equal(slow.log.terminated, 1);
+});
+
+test('C2 cancelled while a worker is still silent: it is ended, no second try is made, no ticker runs on', async () => {
+  const t = handTicker(); const c = new AbortController(); const made: ReturnType<typeof silentWorker>[] = [];
+  const o = outcome(deriveKeyArgon2idOffThread(PASS, SALT, P1, () => { const s = silentWorker(); made.push(s); return s.w; }, t.every, c.signal));
+  await t.run(3); c.abort(); assert.equal(made[0].log.terminated, 1, 'ended in the same moment, not when its ticks run out');
+  await t.run(1); cancelled(o); await t.run(2 * START_TICKS);
+  cancelled(o); assert.equal(made.length, 1); assert.deepEqual(made[0].log, { posted: 0, terminated: 1 }); assert.equal(t.live.size, 0);
+});
+
+test('C3 cancelled while the worker\'s module loads: a worker that comes later is ended and given nothing', async () => {
+  const t = handTicker(); const c = new AbortController(); const late = silentWorker(); let come: (w: Argon2WorkerLike) => void = () => {};
+  const o = outcome(deriveKeyArgon2idOffThread(PASS, SALT, P1, () => new Promise<Argon2WorkerLike>((r) => { come = r; }), t.every, c.signal));
+  await t.run(2); c.abort(); await t.run(1); cancelled(o);
+  come(late.w); await t.run(2);
+  assert.deepEqual(late.log, { posted: 0, terminated: 1 }); assert.equal(t.live.size, 0);
+});
+
+test('C4 cancelled in the moment between "ready" and the request, and before anything began: the passphrase is never handed over, and nothing is derived on this thread', async () => {
+  const t = handTicker(); const c = new AbortController(); const s = silentWorker();
+  const o = outcome(deriveKeyArgon2idOffThread(PASS, SALT, P1, () => s.w, t.every, c.signal));
+  await t.run(1); s.say({ ready: true }); c.abort(); await t.run(2);
+  cancelled(o); assert.deepEqual(s.log, { posted: 0, terminated: 1 });
+  let asked = 0;
+  const before = outcome(deriveKeyArgon2idOffThread(PASS, SALT, P1, () => { asked++; return null; }, t.every, c.signal));
+  await t.run(2); cancelled(before); assert.equal(asked, 0, 'a signal given before the start makes no worker');
+  const c2 = new AbortController();
+  const none = outcome(deriveKeyArgon2idOffThread(PASS, SALT, P1, () => { c2.abort(); return null; }, t.every, c2.signal));
+  await t.run(2); cancelled(none);
+});
+
+test('C5 a signal that is never given changes nothing: the known answer, and no listener stays on it', async () => {
+  const c = new AbortController(); let on = 0;
+  const add = c.signal.addEventListener.bind(c.signal); const rem = c.signal.removeEventListener.bind(c.signal);
+  c.signal.addEventListener = ((...a: Parameters<typeof add>) => { on++; add(...a); }) as typeof add;
+  c.signal.removeEventListener = ((...a: Parameters<typeof rem>) => { on--; rem(...a); }) as typeof rem;
+  const good = fakeWorker(realLogic);
+  assert.equal(hex(await deriveKeyArgon2idOffThread(PASS, SALT, P1, () => good.w, undefined, c.signal)), KAT_1);
+  assert.equal(on, 0); assert.equal(good.log.terminated, 1);
+});
 
 test('K9 no application code calls the SYNCHRONOUS derivation: only kdf.ts itself, the off-thread fallback and the self-test do', () => {
   const allowed = new Set(['lib/crypto/kdf.ts', 'lib/crypto/kdf-offthread.ts', 'lib/sync/vault.selftest.ts']);

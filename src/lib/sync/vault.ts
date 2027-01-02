@@ -377,7 +377,7 @@ export class VaultUnsupportedFormat extends Error {
   constructor(message: string) { super(message); this.name = 'VaultUnsupportedFormat'; }
 }
 
-export async function packVault(contents: VaultContents, passphrase: string): Promise<ArrayBuffer> {
+export async function packVault(contents: VaultContents, passphrase: string, signal?: AbortSignal): Promise<ArrayBuffer> {
   assertPassphraseStrength(passphrase); // F3 — reject weak passphrases on write
 
   // Update lastModified
@@ -400,7 +400,7 @@ export async function packVault(contents: VaultContents, passphrase: string): Pr
 
   // Derive + encrypt body (contents holds the identity, keys, safe word, and a
   // copy of the recovery KeyVault — the daily-unlock path is unchanged).
-  const key = await deriveKeyArgon2idOffThread(passphrase, salt, kdf);
+  const key = await deriveKeyArgon2idOffThread(passphrase, salt, kdf, undefined, undefined, signal);
   const bodyBytes = await aesGcmEncrypt(
     key,
     iv,

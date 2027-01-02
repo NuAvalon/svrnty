@@ -16,6 +16,8 @@
 //    Argon2StartTimeout. There is no limit on the derivation itself: a slow phone needs minutes for it. Ticks, not one long timer: a page that slept or was
 //    busy gets one tick for all that time, so it can't use them up; in the background a browser ticks slower, so the wait is longer there, never shorter.
 //  - The passphrase goes out only AFTER "ready": a worker that never starts never holds it.
+//  - A caller's signal ends it at any moment: while the worker's module loads, between the tries, and while it derives. The worker is ended with it, and the
+//    answer is DeriveCancelled. Only a derivation on this thread can't be stopped: the page stands still, so nobody can press Cancel either.
 
 import { assertParamsWithinLimits, deriveKeyArgon2id } from './kdf';
 import { ARGON2_FAILED, type Argon2Request, type Argon2Response, type Argon2Ready } from './argon2-worker-core';
@@ -49,6 +51,12 @@ export class Argon2StartTimeout extends Error {
   constructor() { super('argon2: the worker did not start'); this.name = 'Argon2StartTimeout'; }
 }
 
+/** The caller's signal ended it. Not a failure: whoever gave the signal knows, and nothing is shown for it. */
+export class DeriveCancelled extends Error {
+  readonly code = 'derive-cancelled' as const;
+  constructor() { super('argon2: cancelled by the caller'); this.name = 'DeriveCancelled'; }
+}
+
 /** Calls `tick` again and again until the returned function is called. Tests pass their own. */
 export type Argon2Ticker = (tick: () => void) => () => void;
 const realTicker: Argon2Ticker = (tick) => { const t = setInterval(tick, START_TICK_MS); return () => clearInterval(t); };
@@ -59,13 +67,16 @@ function end(w: Argon2WorkerLike): void {
 }
 
 /** One try: a worker that said it started; null when none can be had here (the caller derives on this thread); 'silent' when the ticks ran out. */
-function startWorker(factory: Argon2WorkerFactory, every: Argon2Ticker): Promise<Argon2WorkerLike | null | 'silent'> {
+function startWorker(factory: Argon2WorkerFactory, every: Argon2Ticker, signal?: AbortSignal): Promise<Argon2WorkerLike | null | 'silent'> {
   return new Promise((resolve, reject) => {
+    if (signal?.aborted) { reject(new DeriveCancelled()); return; }
     let settled = false;
     let made: Argon2WorkerLike | null = null;
     let left = START_TICKS;
-    const settle = (fn: () => void) => { if (settled) return; settled = true; stop(); fn(); };
+    const settle = (fn: () => void) => { if (settled) return; settled = true; stop(); signal?.removeEventListener('abort', cancel); fn(); };
     const giveUp = (fn: () => void) => settle(() => { if (made) end(made); fn(); });
+    const cancel = () => giveUp(() => reject(new DeriveCancelled()));
+    signal?.addEventListener('abort', cancel);
     const stop = every(() => { left -= 1; if (left <= 0) giveUp(() => resolve('silent')); }); // before the factory: loading its module can hang as well
     (async () => factory())().then((w) => {
       if (settled) { if (w) end(w); return; } // it came after the limit: it is given nothing
@@ -90,14 +101,16 @@ export async function deriveKeyArgon2idOffThread(
   params: { time_cost: number; memory_cost: number; parallelism: number },
   factory: Argon2WorkerFactory = realWorkerFactory,
   every: Argon2Ticker = realTicker,
+  signal?: AbortSignal,
 ): Promise<Uint8Array> {
   assertParamsWithinLimits(params); // a rejected promise, before any worker exists
 
   let w: Argon2WorkerLike | null | 'silent' = 'silent';
-  for (let i = 0; i < START_TRIES && w === 'silent'; i++) w = await startWorker(factory, every);
+  for (let i = 0; i < START_TRIES && w === 'silent'; i++) w = await startWorker(factory, every, signal);
   if (w === 'silent') throw new Argon2StartTimeout(); // not on this thread: a page frozen for minutes is worse than a sentence
+  if (signal?.aborted) { if (w) end(w); throw new DeriveCancelled(); } // it came between "ready" and here
   if (w === null) return deriveKeyArgon2id(passphrase, salt, params);
-  return askWorker(w, passphrase, salt, params);
+  return askWorker(w, passphrase, salt, params, signal);
 }
 
 /** The worker said it started: hand it the request and wait for its answer, however long the derivation takes. */
@@ -106,15 +119,19 @@ function askWorker(
   passphrase: string,
   salt: Uint8Array,
   params: { time_cost: number; memory_cost: number; parallelism: number },
+  signal?: AbortSignal,
 ): Promise<Uint8Array> {
   return new Promise<Uint8Array>((resolve, reject) => {
     let settled = false;
     const finish = (fn: () => void) => {
       if (settled) return;
       settled = true;
+      signal?.removeEventListener('abort', cancel);
       end(w);
       fn();
     };
+    const cancel = () => finish(() => reject(new DeriveCancelled()));
+    signal?.addEventListener('abort', cancel);
     w.onmessage = (ev) => {
       const res = ev.data as Partial<Argon2Response> | null | undefined;
       if (res && res.ok === true && res.key instanceof ArrayBuffer) { const key = res.key; finish(() => resolve(new Uint8Array(key))); }

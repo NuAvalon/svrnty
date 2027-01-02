@@ -76,12 +76,12 @@ function aadFor(p: { time_cost: number; memory_cost: number; parallelism: number
 }
 
 /** Encrypt `plaintext` under `password`. Argon2id (in a worker), a fresh salt and iv, the parameters authenticated. The only way this module writes. */
-export async function sealWithPassword(plaintext: Uint8Array, password: string): Promise<SealedEnvelope> {
+export async function sealWithPassword(plaintext: Uint8Array, password: string, signal?: AbortSignal): Promise<SealedEnvelope> {
   assertPassphraseStrength(password); // the writer refuses a short password itself, whoever calls it (the dialogs check first, for a clear message)
   const salt = randomBytes(SALT_LENGTH);
   const iv = randomBytes(IV_LENGTH);
   const kdf_params = (({ time_cost, memory_cost, parallelism }) => ({ time_cost, memory_cost, parallelism }))(defaultArgon2Params(salt));
-  const key = await deriveKeyArgon2idOffThread(password, salt, kdf_params);
+  const key = await deriveKeyArgon2idOffThread(password, salt, kdf_params, undefined, undefined, signal);
   try {
     const ct = await aesGcmEncrypt(key, iv, plaintext, aadFor(kdf_params));
     return { algorithm: ENVELOPE_ALGORITHM, kdf: ENVELOPE_KDF_ARGON2ID, kdf_params, salt: toBase64(salt), iv: toBase64(iv), data: toBase64(ct) };
@@ -103,7 +103,7 @@ function b64Field(env: Record<string, unknown>, name: 'salt' | 'iv' | 'data'): U
 }
 
 /** Decrypt an envelope. Throws EnvelopeRefused for a file this version will not try, and lets a wrong password / damaged data surface as the platform's own decrypt failure. */
-export async function openWithPassword(envelope: unknown, password: string): Promise<OpenedEnvelope> {
+export async function openWithPassword(envelope: unknown, password: string, signal?: AbortSignal): Promise<OpenedEnvelope> {
   if (envelope === null || typeof envelope !== 'object') throw new EnvelopeRefused('not-an-envelope', 'This is not a password-protected export.');
   const env = envelope as Record<string, unknown>;
   const salt = b64Field(env, 'salt');
@@ -117,7 +117,7 @@ export async function openWithPassword(envelope: unknown, password: string): Pro
     try { assertParamsWithinLimits({ algorithm: ENVELOPE_KDF_ARGON2ID, ...params }); }
     catch { throw new EnvelopeRefused('unsafe-params', 'This file asks for settings this version will not run.'); }
     if (salt.length !== SALT_LENGTH || iv.length !== IV_LENGTH) throw new EnvelopeRefused('bad-field', 'This file is not in a shape this version reads.');
-    const key = await deriveKeyArgon2idOffThread(password, salt, params);
+    const key = await deriveKeyArgon2idOffThread(password, salt, params, undefined, undefined, signal);
     try {
       return { plaintext: await aesGcmDecrypt(key, iv, data, aadFor(params)), legacy: false };
     } catch (e) {
