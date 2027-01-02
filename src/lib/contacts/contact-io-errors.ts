@@ -12,6 +12,7 @@ import { ContactBookTooLarge } from './book-import';
 import { UnreadableContactRows, UNREADABLE_REFUSAL_WORDS } from './unreadable-rows';
 import { SEALED_BOOK_MESSAGES } from './sealed-book-import';
 import { errorTag } from '@/lib/error-tag';
+import { KeysInNoFile } from '@/lib/crypto/recovery-envelope';
 import { keyRefusalLine } from '@/lib/identity/key-epoch-copy';
 
 export type ContactIoFailure = 'export-password-short' | 'private-key-missing' | 'import-password-required';
@@ -28,6 +29,8 @@ export const CONTACT_IO_MESSAGES = Object.freeze({
   exportUnknown: "The export didn't finish. Try again.",
   keyExportUnknown: "The key export didn't finish. Try again.",
   privateKeyMissing: "This device doesn't have your private key, so there's nothing to export.",
+  /** Keys made from the words and a second secret go into no file. */
+  keysInNoFile: "This identity's keys can't be downloaded: no file this app makes holds them. To move it to another phone, use your recovery words and your backup file.",
   /** Unchanged wording: a pasted text that is not JSON. */
   invalidJson: 'Invalid JSON format',
   /** The number is the check's own constant, never a written-out digit. Byte-identical to the sentence the export dialog threw before. */
@@ -48,6 +51,7 @@ export function exportFailureMessage(err: unknown): string {
 /** The private-key export dialog's catch. */
 export function keyExportFailureMessage(err: unknown): string {
   if (err instanceof ContactIoRefused && err.code === 'private-key-missing') return CONTACT_IO_MESSAGES.privateKeyMissing;
+  if (err instanceof KeysInNoFile) return CONTACT_IO_MESSAGES.keysInNoFile;
   const refused = keyRefusalLine(err, 'export'); // refused before any file is made
   if (refused !== null) return refused;
   return dbUpgradeBlockedMessage(err) ?? CONTACT_IO_MESSAGES.keyExportUnknown;

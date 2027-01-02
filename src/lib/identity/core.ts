@@ -19,7 +19,9 @@ import {
   type KeyVault,
   type Shard,
 } from '@/lib/crypto/recovery';
-import { withKeysFrom, WORDS_AND_SECRET, type KeysFrom } from './keys-from';
+import { marksSecret, withKeysFrom, WORDS_AND_SECRET, type KeysFrom } from './keys-from';
+import { KeysInNoFile } from '../crypto/recovery-envelope';
+import { keepFileKey } from '../crypto/file-key';
 import { newVaultSecret } from '../crypto/vault-secret';
 import { isTwoHalfKeysLive } from '../claim-gates';
 
@@ -167,7 +169,8 @@ export class SoverentityIdentity {
       const serialized = serializeMailboxKeypair(receive);
       receive.x25519Sec.fill(0);
       receive.mlkem1024Sec.fill(0);
-      await this.storeDevice(fingerprint, publicKey, serialized);
+      if (vaultSecret) await keepFileKey(masterSecret, vaultSecret, (fileKey) => this.storeDevice(fingerprint, publicKey, serialized, fileKey));
+      else await this.storeDevice(fingerprint, publicKey, serialized);
       await writePrivateFile(join(this.storageDir, `${fingerprint}.document`), JSON.stringify({
         v: 1, first: Buffer.from(first).toString('base64'), firstKeys: Buffer.from(firstKeys).toString('base64'),
       }));
@@ -181,8 +184,8 @@ export class SoverentityIdentity {
 
   // The filesystem adapter has no browser session. Seal device-local data
   // to the identity, separately from the exportable identity and recovery vault.
-  private async storeDevice(fp: string, armoredKey: string, receive?: ReturnType<typeof serializeMailboxKeypair>) {
-    const message = await createMessage({ text: JSON.stringify({ install: newInstall(), receive }) });
+  private async storeDevice(fp: string, armoredKey: string, receive?: ReturnType<typeof serializeMailboxKeypair>, fileKey?: Uint8Array) {
+    const message = await createMessage({ text: JSON.stringify({ install: newInstall(), receive, ...(fileKey ? { file_key: Buffer.from(fileKey).toString('hex') } : {}) }) });
     const sealed = await encrypt({ message, encryptionKeys: await readKey({ armoredKey }) });
     await writePrivateFile(join(this.storageDir, `${fp}.device`), sealed);
   }
@@ -192,7 +195,7 @@ export class SoverentityIdentity {
     const privateKey = await readPrivateKey({ armoredKey: key.privateKey });
     const message = await readMessage({ armoredMessage: await readFile(join(this.storageDir, `${fp}.device`), 'utf8') });
     const { data } = await decrypt({ message, decryptionKeys: await decryptKey({ privateKey, passphrase: key.passphrase }) });
-    return JSON.parse(data) as { install: ReturnType<typeof newInstall>; receive?: ReturnType<typeof serializeMailboxKeypair> };
+    return JSON.parse(data) as { install: ReturnType<typeof newInstall>; receive?: ReturnType<typeof serializeMailboxKeypair>; file_key?: string };
   }
 
   async verifyIdentifier({
@@ -240,6 +243,7 @@ export class SoverentityIdentity {
       };
 
       if (includePrivate) {
+        if (marksSecret(identity)) throw new KeysInNoFile();
         const keys = await this.loadKey(fingerprint);
         exportData.private_key = keys.privateKey;
         exportData.passphrase = keys.passphrase;

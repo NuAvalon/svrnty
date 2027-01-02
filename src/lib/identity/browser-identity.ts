@@ -30,6 +30,7 @@ import {
   loadVault,
   initDeviceMailboxAtGenesis,
   storeMailboxAuthRoot,
+  storeFileKey,
   setActiveFingerprint,
   getActiveFingerprint,
   hasIdentity,
@@ -54,7 +55,9 @@ import {
   isEncryptedSvrntyFile,
   type EncryptedSvrntyFile,
 } from '@/lib/crypto/encrypted-backup';
-import { WORDS_AND_SECRET } from './keys-from';
+import { marksSecret, withKeysFrom, WORDS_AND_SECRET } from './keys-from';
+import { KeysInNoFile } from '../crypto/recovery-envelope';
+import { keepFileKey } from '../crypto/file-key';
 
 interface UserID {
   name: string;
@@ -296,11 +299,14 @@ export class BrowserIdentity {
         await renewInstall(fingerprint);
         await storeOwnDocument(fingerprint, document);
         await storeIdentity(fingerprint, identity, vaultSecret ? WORDS_AND_SECRET : 'words');
+        // The file key last: where it lies, the identity it stands for lies whole.
+        if (vaultSecret) await keepFileKey(masterSecret, vaultSecret, (fileKey) => storeFileKey(fingerprint, fileKey));
         await setActiveFingerprint(fingerprint);
         pending.saved = 'open';
         await runGenesisHooks(fingerprint);
         await writeVisibilityDefaultIfAbsent(fingerprint, { v: 1, value: 'on' }).catch(() => false);
-        return { identity, fingerprint, seedPhrase, shards, vault };
+        // With the mark the row has, so the screen knows the kind before the first reload.
+        return { identity: withKeysFrom(identity, null, vaultSecret ? WORDS_AND_SECRET : 'words'), fingerprint, seedPhrase, shards, vault };
       };
       const locks = globalThis.navigator?.locks;
       return await (locks ? locks.request('svrnty:signup', persist) : persist());
@@ -355,6 +361,7 @@ export class BrowserIdentity {
     };
 
     if (includePrivate) {
+      if (marksSecret(identity)) throw new KeysInNoFile();
       const keys = await loadKey(fingerprint);
       if (keys) {
         exportData.private_key = keys.privateKey;

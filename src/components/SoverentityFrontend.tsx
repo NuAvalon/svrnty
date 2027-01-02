@@ -65,6 +65,7 @@ import { AppLockSettingsPanel } from '@/components/app-lock/AppLockSettingsPanel
 import { RelaySettings } from '@/components/settings/RelaySettings';
 import { DeliverySettings } from '@/components/settings/DeliverySettings';
 import { TrustMapSettings } from '@/components/settings/TrustMapSettings';
+import { marksSecret } from '@/lib/identity/keys-from';
 import { HeldMessagesMount } from '@/components/held/HeldMessagesMount';
 import { RelayHoldsMount } from '@/components/relay/RelayHoldsMount';
 import type { AppLockPrefs } from '@/components/app-lock/app-lock-prefs';
@@ -868,7 +869,7 @@ export function SoverentityFrontend({
               const { recoverFromSeedPhrase } = await import('@/lib/crypto/recovery');
               const bundle = await recoverFromSeedPhrase(backup.vault, soulSeedPhrase.trim());
               // Prefer recovering keys from the vault when plaintext keys were omitted (true 2nd factor).
-              if (!backup.keys) {
+              if (!backup.keys && bundle.classical_private_key && bundle.classical_passphrase) {
                 backup.keys = {
                   privateKey: bundle.classical_private_key,
                   passphrase: bundle.classical_passphrase,
@@ -895,7 +896,7 @@ export function SoverentityFrontend({
             try {
               const { recoverFromSeedPhrase } = await import('@/lib/crypto/recovery');
               const bundle = await recoverFromSeedPhrase(data.vault, soulSeedPhrase.trim());
-              if (!data.keys) {
+              if (!data.keys && bundle.classical_private_key && bundle.classical_passphrase) {
                 data.keys = {
                   privateKey: bundle.classical_private_key,
                   passphrase: bundle.classical_passphrase,
@@ -2144,13 +2145,16 @@ export function SoverentityFrontend({
                   close();
                 }}
               />
-              <CardMenuItem
-                label="Download Keys"
-                onClick={() => {
-                  setPendingExportAuth('keys');
-                  close();
-                }}
-              />
+              {/* Keys made from the words and a second secret go into no file; the dialog refuses them too. */}
+              {!marksSecret(identity) && (
+                <CardMenuItem
+                  label="Download Keys"
+                  onClick={() => {
+                    setPendingExportAuth('keys');
+                    close();
+                  }}
+                />
+              )}
               <CardMenuItem
                 label="Export Contacts"
                 onClick={() => {

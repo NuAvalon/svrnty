@@ -192,7 +192,8 @@ export function isMeetingInviteLive(): boolean {
 /**
  * Keys made from the recovery words AND a second secret that lies only in the backup (vault-secret.ts).
  *
- * FALSE: not on before the return by the words alone is in. With it on, "words, no file" is refused, because the words can't tell whether a second
+ * FALSE: not on before the return by the words alone is in, nor before BOTH halves of the backup file without keys are: making it (sync/vault-v5.ts) and
+ * coming back from it. With it on, "words, no file" is refused, because the words can't tell whether a second
  * secret exists and would make OTHER keys. Once it has been on for people it can't simply go off again. Only MAKING is switched: a backup that holds
  * the secret restores either way. Read by the two sign-ups and by that refusal, nobody else (claim-gates.test.ts).
  */

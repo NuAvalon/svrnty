@@ -77,14 +77,15 @@ export interface PrivateKeyBundle {
   vault_secret?: string;
   mailbox_generation?: number;
   mailbox_counter?: number;
+  // The four secret keys. Absent when the bundle has a `vault_secret`: the words and that secret make them again, so no file holds a finished key.
   /** PGP armored private key (ED25519) */
-  classical_private_key: string;
+  classical_private_key?: string;
   /** Passphrase for PGP key */
-  classical_passphrase: string;
+  classical_passphrase?: string;
   /** ML-DSA-87 secret key, base64 */
-  pq_signing_secret_key: string;
+  pq_signing_secret_key?: string;
   /** ML-KEM-1024 secret key, base64 */
-  pq_kem_secret_key: string;
+  pq_kem_secret_key?: string;
   /** ML-DSA-87 PUBLIC key, base64 — carried so RESTORE can reconstruct the canonical fp
    *  SHA256(sign‖enc‖kem‖sig) without deriving pub-from-secret (@noble exposes no ML-DSA
    *  secret→public; ML-DSA's pub is not a substring of its secret). Optional for back-compat:
@@ -390,6 +391,20 @@ export interface RecoveryReport {
   left_out: NamedBadPiece[];
   /** 'list': the pieces the list accepted opened it. 'hash-search': the list could not vouch for enough pieces (or there is none) and the vault hash found the secret. */
   method: 'list' | 'hash-search';
+  /** Only when the bundle has a second secret instead of keys: the words' secret, for the same restore as the typed words. In memory only; the caller wipes it. */
+  masterSecret?: Uint8Array;
+}
+
+/** Open the vault with the secret the pieces gave. The secret goes on only where it is needed to make the keys; else, and on any error, it is wiped here. */
+async function openedWith(vault: KeyVault, secret: Uint8Array): Promise<Pick<RecoveryReport, 'bundle' | 'masterSecret'>> {
+  let handedOn = false;
+  try {
+    const bundle = await decryptVault(vault, secret);
+    handedOn = bundle.vault_secret !== undefined;
+    return handedOn ? { bundle, masterSecret: secret } : { bundle };
+  } finally {
+    if (!handedOn) secret.fill(0);
+  }
 }
 
 /**
@@ -409,11 +424,11 @@ export async function recoverFromShardsReported(
     const secret = await reconstructFromShards(checked.good).catch(() => null);
     // The hash decides, not the list: if it does not match, the list marked a bad piece good, and the search below finds the real secret or refuses.
     if (secret !== null && hashMasterSecret(secret) === vault.master_secret_hash) {
-      return { bundle: await decryptVault(vault, secret), left_out: checked.bad, method: 'list' };
+      return { ...await openedWith(vault, secret), left_out: checked.bad, method: 'list' };
     }
   }
   const found = await secretByHash(vault, shards, threshold);
-  if (found) return { bundle: await decryptVault(vault, found), left_out: checked.bad, method: 'hash-search' };
+  if (found) return { ...await openedWith(vault, found), left_out: checked.bad, method: 'hash-search' };
   const distinct = new Set(shards.filter((s) => typeof s?.data === 'string').map((s) => s.data)).size;
   if (checked.bad.length > 0 || distinct < need) {
     throw new RecoveryPiecesRefused('recovery-pieces-insufficient', 'Not enough pieces that fit this backup to rebuild the recovery key.');
@@ -426,7 +441,9 @@ export async function recoverFromShards(
   vault: KeyVault,
   shards: Shard[]
 ): Promise<PrivateKeyBundle> {
-  return (await recoverFromShardsReported(vault, shards)).bundle;
+  const { bundle, masterSecret } = await recoverFromShardsReported(vault, shards);
+  masterSecret?.fill(0);
+  return bundle;
 }
 
 /**

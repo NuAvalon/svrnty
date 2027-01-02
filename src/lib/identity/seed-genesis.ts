@@ -25,7 +25,7 @@ export async function assertSignUpCanComeBack(vault: KeyVault, masterSecret: Uin
   }
 }
 
-/** With a vault secret the keys need both, and the bundle carries it. The person's document keeps its id: only its everyday keys are these ones. */
+/** With a vault secret the keys need both, and the bundle carries it INSTEAD of the four secret keys: who has the words makes them again from it. The person's document keeps its id: only its everyday keys are these ones. */
 export async function seedGenesis(masterSecret: Uint8Array, vaultSecret?: Uint8Array) {
   const material = deriveIdentityKeyMaterial(masterSecret, 0, vaultSecret);
   try {
@@ -39,17 +39,18 @@ export async function seedGenesis(masterSecret: Uint8Array, vaultSecret?: Uint8A
     });
     const { fingerprint } = material;
     const keyBundle: PrivateKeyBundle = {
-      classical_private_key: privateKey,
-      classical_passphrase: passphrase,
-      pq_signing_secret_key: pq.signing.secretKey,
-      pq_kem_secret_key: pq.kem.secretKey,
+      ...(vaultSecret ? { vault_secret: vaultSecretField(vaultSecret) } : {
+        classical_private_key: privateKey,
+        classical_passphrase: passphrase,
+        pq_signing_secret_key: pq.signing.secretKey,
+        pq_kem_secret_key: pq.kem.secretKey,
+      }),
       pq_signing_public_key: pq.signing.publicKey,
       pq_kem_public_key: pq.kem.publicKey,
       identity_fingerprint: fingerprint,
       durable_epoch: 0,
       durable_fingerprint: fingerprint,
       seed_derived: true,
-      ...(vaultSecret ? { vault_secret: vaultSecretField(vaultSecret) } : {}),
       mailbox_generation: 0,
       mailbox_counter: 0,
     };

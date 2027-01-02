@@ -11,6 +11,7 @@ import * as store from './client-store';
 import { BrowserIdentity } from './browser-identity';
 import { SoverentityIdentity } from './core';
 import { madeFromWords, marksSecret, withKeysFrom, WORDS_AND_SECRET } from './keys-from';
+import { KeysInNoFile } from '../crypto/recovery-envelope';
 import { createShards, generateMasterSecret } from '../crypto/recovery';
 import { mintFixtureOwner, type FixtureOwner } from './owner-keys-test-fixture';
 
@@ -151,13 +152,18 @@ test('an identity made from its words never has recovery pieces: none goes into 
   await store.storeIdentity(byRow.fingerprint, byRow.identity, WORDS_AND_SECRET);
   assert.equal(await plant(byRow, {}), null);
 
-  for (const o of [older, byRow]) {
+  const words = await mintFixtureOwner();
+  await store.storeIdentity(words.fingerprint, { ...words.identity, seed_derived: true }, 'words');
+  assert.equal(await plant(words, {}), null);
+
+  for (const o of [older, words, byRow]) {
     await store.storeKey(o.fingerprint, o.classical.privateKey, o.classical.passphrase);
     await store.storeShards(o.fingerprint, await pieces(o) as never);
   }
-  await store.storeVault(byRow.fingerprint, { encrypted_keys: 'x', iv: 'x', auth_tag: 'x', master_secret_hash: 'x' }); // without one there is no backup at all
   assert.ok((await store.exportAll(older.fingerprint, true)).shards, 'control');
-  assert.equal((await store.exportAll(byRow.fingerprint, true)).shards, undefined);
+  assert.equal((await store.exportAll(words.fingerprint, true)).shards, undefined);
+  await assert.rejects(store.exportAll(byRow.fingerprint, true), (e) => e instanceof KeysInNoFile, 'no such backup at all');
+  assert.equal((await store.exportAll(byRow.fingerprint, false)).shards, undefined);
 });
 
 test('unlocking makes no random mailbox root for an identity with the mark, also when its older mark is gone', async () => {

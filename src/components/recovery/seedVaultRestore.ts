@@ -4,6 +4,7 @@ import { seedGenesis } from '@/lib/identity/seed-genesis';
 import { deriveIdentityKeyMaterial, encodeSeedDocument } from '@/lib/identity/seed-keys';
 import { madeFromWords, WORDS_AND_SECRET } from '@/lib/identity/keys-from';
 import { vaultSecretOf } from '@/lib/crypto/vault-secret';
+import { keepFileKey } from '@/lib/crypto/file-key';
 import { isTwoHalfKeysLive } from '@/lib/claim-gates';
 import { mailboxRootFromMasterSecret, MAX_MAILBOX_INDEX } from '@/lib/crypto/mailbox-auth-seed';
 import { equalBytes } from '@noble/curves/utils.js';
@@ -22,6 +23,7 @@ import {
   renewInstall,
   loadIdentity,
   storeMailboxAuthRootFromWords,
+  storeFileKey,
   loadMailboxAuthRoot,
   assertMailboxRootBeforeRestore,
   initDeviceMailboxAtGenesis,
@@ -144,19 +146,27 @@ async function restoreSeed(
       bundle = await decryptVault(kv, _ms);
       // Only the words can seal the bundle, so it decides what the keys are made from; never a row, never the file's identity.
       vaultSecret = vaultSecretOf(bundle);
+      if (vaultSecret) {
+        // Such an envelope holds no keys: the words and the second secret make them. Whatever it says about a secret key is not used.
+        const { privateKey, passphrase, pq, fingerprint: made } = await seedGenesis(_ms, vaultSecret);
+        if (made !== bundle.identity_fingerprint) throw new RestoreThrow('seed-backup-identity-mismatch', 'Seed and backup identity mismatch');
+        bundle = { ...bundle, classical_private_key: privateKey, classical_passphrase: passphrase, pq_signing_secret_key: pq.signing.secretKey, pq_kem_secret_key: pq.kem.secretKey };
+      }
     } else {
       const genesis = await seedGenesis(_ms);
       document = { first: genesis.first, firstKeys: genesis.firstKeys };
       bundle = genesis.keyBundle;
       kv = (await createKeyVault(bundle, 3, 5, genesis.fingerprint, _ms, { createShards: false })).vault;
     }
+    const { classical_private_key: armoredKey, classical_passphrase: keyPassphrase } = bundle;
+    if (!armoredKey || !keyPassphrase) throw new RestoreThrow('vault-recovery-unreadable', 'The recovery envelope holds neither keys nor a second secret.');
     // Legacy files carry typed user IDs. New keys carry only the neutral ID.
-    const locked = await readPrivateKey({ armoredKey: bundle.classical_private_key });
+    const locked = await readPrivateKey({ armoredKey });
     unlocked = locked.isDecrypted()
       ? locked
       : await decryptKey({
           privateKey: locked,
-          passphrase: bundle.classical_passphrase,
+          passphrase: keyPassphrase,
         });
     const publicKeyObj = unlocked.toPublic();
     const publicKey = publicKeyObj.armor();
@@ -268,9 +278,11 @@ async function restoreSeed(
       signing: { algorithm: 'ML-DSA-87', publicKey: post_quantum.sig_public_key, secretKey: bundle.pq_signing_secret_key },
       kem: { algorithm: 'ML-KEM-1024', publicKey: post_quantum.kem_public_key, secretKey: bundle.pq_kem_secret_key },
     });
-    await storeKey(fingerprint, bundle.classical_private_key, bundle.classical_passphrase);
+    await storeKey(fingerprint, armoredKey, keyPassphrase);
     await storeVault(fingerprint, kv);
     await storeIdentity(fingerprint, identity, vaultSecret ? WORDS_AND_SECRET : 'words');
+    // Last, as at sign-up: a phone that holds the file key holds this identity whole. Stopped before it, the words are asked for again and complete it.
+    if (vaultSecret) await keepFileKey(_ms, vaultSecret, (fileKey) => storeFileKey(fingerprint, fileKey));
     // R2a: a seed-only restore does not carry the delivery-receipt choice, so it is UNKNOWN here: the owner is asked once and no receipts go out until they answer.
     await markDeliveryDefaultUnknown(fingerprint);
     await setActiveFingerprint(fingerprint);
