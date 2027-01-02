@@ -100,6 +100,7 @@ export function VaultExportDialog({
   const [suppressionLeftOut, setSuppressionLeftOut] = useState(false);
   const [refusedBlocks, setRefusedBlocks] = useState(0);
   const round = useRef(0); // one for each time the dialog was closed
+  const work = useRef<AbortController | null>(null); // the backup being made: closing the dialog ends it
   const [keyless, setKeyless] = useState(false); // the file of this identity holds no key: other lines are true for it
 
   const [repaired, setRepaired] = useState(false); // the key that locks the backups was missing here, and the words have just made it again
@@ -108,6 +109,8 @@ export function VaultExportDialog({
 
   const reset = () => {
     round.current++;
+    work.current?.abort();
+    work.current = null;
     setStep('auth');
     setPassword('');
     setConfirm('');
@@ -193,10 +196,15 @@ export function VaultExportDialog({
 
   const handleExport = async () => {
     if (!fingerprint || !strongEnough || !match) return;
+    // Cancel is Cancel: from here on, whatever this backup still does after a wait asks first whether its window is still the one that started it.
+    const mine = round.current;
+    const here = () => round.current === mine;
+    const ctl = new AbortController();
+    work.current = ctl;
     setLoading(true);
     setError(null);
     setRepaired(false);
-    const stopSlow = startSlowNotice(setSlow, VAULT_EXPORT_SLOW_AFTER_MS);
+    const stopSlow = startSlowNotice((on) => { if (here()) setSlow(on); }, VAULT_EXPORT_SLOW_AFTER_MS);
     let lockParts: Awaited<ReturnType<typeof import('@/lib/identity/client-store').readFileLockParts>> = null;
     try {
       const { exportAll, readVaultBook, loadPQKeys, getBeaconKeyRecord, readLinksForVault, exportSuppressionCarry, repairSuppressionOrRefuse, readFileLockParts } = await import(
@@ -261,8 +269,9 @@ export function VaultExportDialog({
       const { v5Body } = await import('@/lib/sync/vault-v5-body');
       const { packV5 } = await import('@/lib/sync/vault-v5');
       const packed = lockParts
-        ? await packV5(v5Body(contents), lockParts.envelope, password, lockParts.fileKey)
-        : await packVault(contents, password);
+        ? await packV5(v5Body(contents), lockParts.envelope, password, lockParts.fileKey, ctl.signal)
+        : await packVault(contents, password, ctl.signal);
+      if (!here()) return; // the last look, with no wait between it and the file
       downloadVault(packed);
       // A new sealed vault backup has just been written, so the "restored from an older backup" reminder is done. This is the ONE place that clears it (restored-from-old-backup.ts):
       // not a button, not the plaintext or legacy export paths. Before onDownloaded, so the screen that looks again finds it gone. A failed clear leaves the reminder, which is shown again.
@@ -270,14 +279,14 @@ export function VaultExportDialog({
         const { clearRestoredFromOldBackup } = await import('@/lib/identity/client-store');
         await clearRestoredFromOldBackup(fingerprint);
       } catch { /* the backup is made; a reminder that stays is shown again, never lost */ }
-      setStep('done');
-      onDownloaded?.();
+      if (here()) setStep('done');
+      onDownloaded?.(); // the file is written, whether or not the window is still open
     } catch (err) {
-      showFailure(err);
+      if (here()) showFailure(err); // closed: nobody is waiting for an answer, and a cancelled backup is no failure
     } finally {
-      lockParts?.fileKey.fill(0);
+      lockParts?.fileKey.fill(0); // always, whatever the window does
       stopSlow();
-      setLoading(false);
+      if (here()) { work.current = null; setLoading(false); } // a window opened since shows its own work
     }
   };
 

@@ -123,7 +123,7 @@ test('S4 the root leaves in ONE place, the passphrase-sealed vault (readLinksFor
   assert.doesNotMatch(exportAll, FORBID, 'E1 exportAll (client-store.ts)');
   const dialog = read('src/components/export/VaultExportDialog.tsx');
   const i = dialog.indexOf('const vaultKeys = {');
-  const j = dialog.indexOf('await packVault(contents, password)');
+  const j = dialog.indexOf('await packVault(contents, password, ctl.signal)');
   assert.ok(i >= 0 && j > i, 'the vault payload block markers exist');
   assert.doesNotMatch(dialog.slice(i, j), FORBID, 'E2 the vault payload block');
   const bi = browserIdentity();

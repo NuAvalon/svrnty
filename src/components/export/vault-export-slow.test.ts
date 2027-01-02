@@ -75,7 +75,7 @@ const dialog = readFileSync(join(process.cwd(), 'src', 'components', 'export', '
   .split('\n').filter((l) => !/^\s*(\/\/|\*|\/\*)/.test(l)).join('\n');
 
 test('DIALOG: the clock starts when Export is pressed and stops in the finally, so success AND failure remove the line', () => {
-  assert.equal((dialog.match(/startSlowNotice\(setSlow, VAULT_EXPORT_SLOW_AFTER_MS\)/g) ?? []).length, 1, 'one start, with the reviewed delay');
+  assert.equal((dialog.match(/startSlowNotice\(\(on\) => \{ if \(here\(\)\) setSlow\(on\); \}, VAULT_EXPORT_SLOW_AFTER_MS\)/g) ?? []).length, 1, 'one start, with the reviewed delay, and a closed window\'s clock leaves the next one alone');
   const start = dialog.indexOf('const handleExport = async');
   const fin = dialog.indexOf('} finally {', start);
   const end = dialog.indexOf('\n  };', fin);

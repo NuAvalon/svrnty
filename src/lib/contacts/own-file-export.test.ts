@@ -146,7 +146,7 @@ test('O10 the dialog builds the file only through ownFileBook: one call, fed by 
   assert.match(handler, /const\s*\{\s*json\s*,\s*counts\s*\}\s*=\s*ownFileBook\(\s*await getAllContacts\(identityFingerprint\)\s*,/, 'the store\'s list goes straight into ownFileBook and is held under no name');
   assert.equal((handler.match(/\bownFileBook\(/g) ?? []).length, 1);
   assert.equal((handler.match(/\bgetAllContacts\(/g) ?? []).length, 1, 'no second read of the book');
-  assert.match(handler, /sealWithPassword\(new TextEncoder\(\)\.encode\(json\), password\)/, 'what is sealed is exactly the returned text');
+  assert.match(handler, /sealWithPassword\(new TextEncoder\(\)\.encode\(json\), password, ctl\.signal\)/, 'what is sealed is exactly the returned text');
   assert.equal((handler.match(/JSON\.stringify\(/g) ?? []).length, 1, 'the only other text built here is the envelope around the sealed bytes');
   assert.match(handler, /JSON\.stringify\(\{ encrypted: true, \.\.\.sealed \}\)/);
   assert.match(handler, /includePublicKeys\s*[,}]/, 'the tick is handed on');

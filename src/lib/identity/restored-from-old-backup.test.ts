@@ -72,7 +72,7 @@ test('P6 the marker NEVER travels: neither exportAll nor the vault payload names
   const body = store.slice(a, next < 0 ? undefined : a + 1 + next);
   assert.doesNotMatch(body, /RestoredFromOldBackup|restored_from_old_backup|restoredFromOldBackup/, 'exportAll does not carry it');
   const dialog = src('../../components/export/VaultExportDialog.tsx');
-  const pack = dialog.slice(dialog.indexOf('const trustGraph = {'), dialog.indexOf('await packVault(contents, password)'));
+  const pack = dialog.slice(dialog.indexOf('const trustGraph = {'), dialog.indexOf('await packVault(contents, password, ctl.signal)'));
   assert.ok(pack.length > 200, 'the payload block was found');
   assert.doesNotMatch(pack, /RestoredFromOldBackup|restored_from_old_backup|restoredFromOldBackup/, 'the vault payload does not carry it');
 });

@@ -8,7 +8,7 @@
 //   - Every sentence is a constant. Nothing from the file is ever rendered as text, including the owner it names.
 // Run: npx tsx --test src/lib/contacts/sealed-book-import.test.ts
 import { openWithPassword } from '@/lib/crypto/password-envelope';
-import { Argon2StartTimeout } from '@/lib/crypto/kdf-offthread';
+import { Argon2StartTimeout, DeriveCancelled } from '@/lib/crypto/kdf-offthread';
 import { RESTORE_MESSAGES } from '@/lib/identity/restore-errors';
 import { dbUpgradeBlockedMessage } from '@/lib/db-upgrade-blocked';
 import { MAX_FILE_CHARS } from './book-import';
@@ -63,6 +63,7 @@ export async function openSealedBook(
   password: string,
   maxChars: number = MAX_FILE_CHARS,
   open: typeof openWithPassword = openWithPassword,
+  signal?: AbortSignal,
 ): Promise<string> {
   // Before anything is decrypted. A body cannot be larger than its envelope (AES-GCM does not compress), so this already bounds the plaintext; the check
   // after the decrypt is the second, independent bound (the opener is a parameter so a test can hand back an oversize body).
@@ -71,10 +72,11 @@ export async function openSealedBook(
   try { envelope = JSON.parse(text); } catch { throw new SealedBookRefused('malformed'); }
   let plain: Uint8Array;
   try {
-    plain = (await open(envelope, password)).plaintext;
+    plain = (await open(envelope, password, signal)).plaintext;
   } catch (e) {
     // By the envelope's own code, never by its text: only a failed password check is a wrong password.
     if ((e as { code?: unknown } | null)?.code === 'wrong-password') throw new SealedBookRefused('wrong-password');
+    if (e instanceof DeriveCancelled) throw e; // the window was closed: not about the file either
     if (e instanceof Argon2StartTimeout) throw new SealedBookRefused('not-started'); // says nothing about the file
     throw new SealedBookRefused('malformed');
   }
