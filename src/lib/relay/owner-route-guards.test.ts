@@ -20,7 +20,9 @@ import { generateKey, readPrivateKey, decryptKey } from 'openpgp';
 import { generatePQKeypairBundle, uint8ToBase64 } from '@/lib/crypto/pq';
 import { mintCanonicalFingerprint } from '@/lib/identity/fingerprint';
 import { depositEnvelope, resetMailboxStore } from './mailbox-store';
-import { deriveMailboxId, signMailboxPollRequest, signMailboxAckRequest } from './mailbox-auth';
+import { deriveMailboxId, signMailboxPollRequest, signMailboxAckRequest, verifyMailboxPollAuth, DOMAIN_MAILBOX_POLL } from './mailbox-auth';
+import { signWithEnvelope } from '@/lib/crypto/sign-envelope';
+import { canonicalize } from '@/lib/format/canonical';
 import { generateMailboxAuthKeypair, signOwnerRequestV2, deriveMailboxIdV2, type MailboxAuthKeypair } from './mailbox-auth-v2';
 import { resetDeposit429Counts } from './deposit-429-log';
 import { budgetKeyOf, checkOwnerRouteBudget } from './owner-route-budget';
@@ -220,15 +222,16 @@ test('B7 the cache is bounded and fails OPEN when full: no refusal, no eviction,
   assert.equal(lines.filter((l) => l.includes('reason=replay_cache_full')).length, 1, 'logged, one line per window');
 });
 
-test('B8 entries expire with the freshness window (the store does not grow forever)', async () => {
+test('B8 entries expire 5 seconds after the freshness window (the store does not grow forever)', async () => {
   assert.ok(replayMod, 'owner-replay-cache module exists');
   const claim = replayMod!.claimOwnerNonce as (m: string, n: string, expiresAt: number, now: number) => boolean;
   const size = replayMod!.ownerReplayCacheSize as (now: number) => number;
   assert.equal(claim('mbx', 'a'.repeat(32), 1_000, 0), true);
   assert.equal(claim('mbx', 'a'.repeat(32), 1_000, 10), false, 'seen within its window');
   assert.equal(size(10), 1);
-  assert.equal(size(1_001), 0, 'swept after its expiry');
-  assert.equal(claim('mbx', 'a'.repeat(32), 3_000, 1_001), true, 'after expiry the slot is free (freshness already refuses that old ts)');
+  assert.equal(size(6_000), 1, 'kept 5 s beyond its window');
+  assert.equal(size(6_001), 0, 'swept after that');
+  assert.equal(claim('mbx', 'a'.repeat(32), 8_000, 6_001), true, 'after expiry the slot is free (freshness already refuses that old ts)');
 });
 
 test('C1 an owner-route refusal is logged as reason=owner_rate_limit: one line per window, no IP, no mailbox id', async () => {
@@ -345,13 +348,89 @@ test('B11 the full-cache sweep runs at most once a second, and the next allowed 
   try {
     // The oldest four outlive the test, so the small per-call trim cannot free anything; only a full sweep can.
     for (const c of 'abcd') assert.equal(claim('mbx', n(c), far, T), true);
-    for (const c of 'ef') assert.equal(claim('mbx', n(c), T + 100, T), true);
-    assert.equal(claim('mbx', n('g'), far, T + 1), true, 'full: the first sweep frees nothing, so the check is skipped');
-    assert.equal(claim('mbx', n('h'), far, T + 200), true, 'e and f have expired, but a sweep ran under a second ago');
-    assert.equal(claim('mbx', n('h'), far, T + 201), true, 'not recorded: no sweep ran, so the cache is still full');
-    assert.equal(claim('mbx', n('h'), far, T + 1_002), true, 'over a second later a sweep frees e and f, and h is recorded');
-    assert.equal(claim('mbx', n('h'), far, T + 1_003), false, 'recorded: its replay is refused');
+    for (const c of 'ef') assert.equal(claim('mbx', n(c), T - 4_900, T), true); // kept until T + 100
+    assert.equal(claim('mbx', n('0'), far, T + 1), true, 'full: the first sweep frees nothing, so the check is skipped');
+    assert.equal(claim('mbx', n('1'), far, T + 200), true, 'e and f have expired, but a sweep ran under a second ago');
+    assert.equal(claim('mbx', n('1'), far, T + 201), true, 'not recorded: no sweep ran, so the cache is still full');
+    assert.equal(claim('mbx', n('1'), far, T + 1_002), true, 'over a second later a sweep frees e and f, and the last one is recorded');
+    assert.equal(claim('mbx', n('1'), far, T + 1_003), false, 'recorded: its replay is refused');
   } finally { console.warn = warn; }
+});
+
+test('B12 v1: a used request stays used through the last millisecond at which it is still fresh (59,999 / 60,000 / 60,001 ms)', async () => {
+  const mbx = deriveMailboxId(OWNER.fp);
+  const T = 1_800_000_000_000;
+  const at = async (h: Record<string, string>, now: number) => verifyMailboxPollAuth(new Request('http://r.test/', { headers: h }), mbx, now);
+  const sign = () => signMailboxPollRequest({ mailboxId: mbx, now: T, ...v1Args(OWNER) });
+  for (const late of [59_999, 60_000, 60_001]) {
+    const used = await sign();
+    assert.equal(await at(used, T), true, 'first use');
+    assert.equal(await at(used, T + late), false, `its replay at ${late} ms`);
+  }
+  // Controls: an UNUSED request is still accepted at 60,000 ms (so there the refusal above comes from the memory, not from its age), and not after.
+  assert.equal(await at(await sign(), T + 60_000), true, 'unused, at 60,000 ms');
+  assert.equal(await at(await sign(), T + 60_001), false, 'unused, at 60,001 ms: too old');
+});
+
+test('B13 neither the small trim nor the full sweep drops an entry in the last millisecond at which its request is still fresh', () => {
+  assert.ok(replayMod, 'owner-replay-cache module exists');
+  const claim = replayMod!.claimOwnerNonce as (m: string, n: string, expiresAt: number, now: number) => boolean;
+  const size = replayMod!.ownerReplayCacheSize as (now: number) => number;
+  const n = (c: string) => c.repeat(32);
+  assert.equal(claim('mbx', n('a'), 1_000, 0), true);
+  assert.equal(claim('mbx', n('b'), 9_000, 1_000), true, 'another request in that millisecond runs the trim');
+  assert.equal(claim('mbx', n('a'), 1_000, 1_000), false, 'still remembered after the trim');
+  assert.equal(size(1_000), 2, 'the sweep keeps it too');
+  assert.equal(claim('mbx', n('a'), 1_000, 1_000), false, 'still remembered after the sweep');
+  assert.equal(claim('mbx', n('a'), 1_000, 6_000), false, 'and 5 s beyond its window');
+  assert.equal(size(6_000), 2, 'the sweep keeps it until then');
+  assert.equal(size(6_001), 1, 'control: one millisecond later it goes');
+});
+
+test('B15 a used nonce stays used for a caller with a slightly older clock', () => {
+  assert.ok(replayMod, 'owner-replay-cache module exists');
+  const claim = replayMod!.claimOwnerNonce as (m: string, n: string, expiresAt: number, now: number) => boolean;
+  const n = (c: string) => c.repeat(32);
+  assert.equal(claim('mbx', n('a'), 1_000, 1_000), true);
+  assert.equal(claim('mbx', n('b'), 9_000, 1_001), true, 'another request, one millisecond later, runs the trim');
+  assert.equal(claim('mbx', n('a'), 1_000, 1_000), false);
+});
+
+test('B16 the whole v1 verifier: of two identical requests in progress together exactly one passes, whatever else is recorded meanwhile', async () => {
+  assert.ok(replayMod, 'owner-replay-cache module exists');
+  const claim = replayMod!.claimOwnerNonce as (m: string, n: string, expiresAt: number, now: number) => boolean;
+  const mbx = deriveMailboxId(OWNER.fp);
+  const T = 1_800_000_000_000;
+  const last = T + 60_000;
+  let other = 0;
+  for (const between of [false, true]) for (let i = 0; i < 15; i++) {
+    resetGuards();
+    const headers = await signMailboxPollRequest({ mailboxId: mbx, now: T, ...v1Args(OWNER) });
+    const verify = () => verifyMailboxPollAuth(new Request('http://r.test/', { headers }), mbx, last);
+    const first = verify().then((ok) => {
+      if (between) claim('mbx_other', (++other).toString(16).padStart(32, '0'), last + 60_000, last + 1);
+      return ok;
+    });
+    await new Promise((r) => setImmediate(r));
+    const second = verify();
+    assert.equal(Number(await first) + Number(await second), 1, `round ${i}, another request recorded in between: ${between}`);
+  }
+});
+
+test('B14 a validly signed request whose nonce is not 32 lowercase hex characters is refused; the same helper with ours is accepted', async () => {
+  const mbx = deriveMailboxId(OWNER.fp);
+  const T = 1_800_000_000_000;
+  const template = JSON.parse(Buffer.from((await signMailboxPollRequest({ mailboxId: mbx, now: T, ...v1Args(OWNER) }))[OWNER_AUTH_HEADER], 'base64url').toString('utf8'));
+  const accepted = async (nonce: string) => {
+    const sig = await signWithEnvelope(DOMAIN_MAILBOX_POLL, canonicalize({ mailbox_id: mbx, nonce, ts: T }), OWNER.priv, OWNER.pass);
+    const header = Buffer.from(JSON.stringify({ ...template, nonce, signature: sig.classical }), 'utf8').toString('base64url');
+    return verifyMailboxPollAuth(new Request('http://r.test/', { headers: { [OWNER_AUTH_HEADER]: header } }), mbx, T);
+  };
+  assert.equal(await accepted('0123456789abcdef'.repeat(2)), true, 'control: our own form');
+  for (const [what, nonce] of [
+    ['empty', ''], ['31 characters', 'a'.repeat(31)], ['33 characters', 'a'.repeat(33)], ['128 characters', 'a'.repeat(128)],
+    ['capitals', 'A'.repeat(32)], ['not hex', 'g'.repeat(32)], ['a line break at the end', `${'a'.repeat(32)}\n`],
+  ] as const) assert.equal(await accepted(nonce), false, what);
 });
 
 // ---------------- v2 owner requests: refused until clients move to v2 ----------------

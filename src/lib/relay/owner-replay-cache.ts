@@ -1,7 +1,8 @@
 // src/lib/relay/owner-replay-cache.ts
 // One-time use of a signed owner request (poll / ack / claim), v1 and v2 (mailbox-auth.ts, mailbox-auth-v2.ts). Freshness alone let a captured or self-made request be
 // re-sent for the whole window, each copy costing the relay a full signature verify. Every owner bundle carries a random nonce;
-// this remembers (mailbox_id, nonce) until the request's freshness window closes, so a second copy is refused like a non-owner.
+// this remembers (mailbox_id, nonce) through the LAST millisecond at which the request is still fresh, and KEEP_LONGER_MS beyond it, so a
+// second copy is refused like a non-owner. Every place that reads or drops an entry uses one comparison (expired() below).
 //
 // Only a request whose signature already checked out is recorded (after the full check), so a
 // stranger cannot fill the cache with nonces of mailboxes they don't own. Bounded: at replayCacheMax live entries a sweep runs; if it
@@ -14,7 +15,8 @@
 import { mailboxConfig } from './mailbox-config';
 import { logDeposit429 } from './deposit-429-log';
 
-const MAX_NONCE_LEN = 128;
+/** The one form our clients make: 16 random bytes as lowercase hex (v1: randomNonce; v2: the 16 wire bytes). */
+const NONCE_FORM = /^[0-9a-f]{32}$/;
 const SWEEP_EVERY_MS = 1_000; // at most one O(n) sweep per second, however many verified requests arrive while the cache is full
 
 declare global {
@@ -29,8 +31,15 @@ function cache(): Map<string, number> {
 
 const keyOf = (mailboxId: string, nonce: string) => `${mailboxId}\n${nonce}`;
 
+/**
+ * `expiresAt` is the last millisecond at which the request is still fresh. An entry is kept a little longer: a verifier reads its clock when
+ * it starts, so requests in progress don't all carry the same time. Refuses nobody: a request that old is refused by its age anyway.
+ */
+const KEEP_LONGER_MS = 5_000;
+const expired = (expiresAt: number, now: number) => now > expiresAt + KEEP_LONGER_MS;
+
 function sweep(c: Map<string, number>, now: number): void {
-  for (const [k, exp] of c) if (now >= exp) c.delete(k);
+  for (const [k, exp] of c) if (expired(exp, now)) c.delete(k);
 }
 
 /** Drop a few of the oldest entries if expired (bounded work per call, so the map tracks its live size in steady state). */
@@ -38,19 +47,19 @@ function trimOldest(c: Map<string, number>, now: number): void {
   let n = 0;
   for (const [k, exp] of c) {
     if (n++ >= 4) break;
-    if (now >= exp) c.delete(k);
+    if (expired(exp, now)) c.delete(k);
   }
 }
 
-/** True if this (mailbox_id, nonce) was already used and its window has not closed. A malformed nonce reads as used. */
+/** True if this (mailbox_id, nonce) was already used and its entry is still kept. A nonce in any other form than ours reads as used. */
 export function isOwnerNonceSeen(mailboxId: string, nonce: string, now: number): boolean {
-  if (typeof nonce !== 'string' || nonce.length === 0 || nonce.length > MAX_NONCE_LEN) return true;
+  if (typeof nonce !== 'string' || !NONCE_FORM.test(nonce)) return true;
   const exp = cache().get(keyOf(mailboxId, nonce));
-  return exp !== undefined && now < exp;
+  return exp !== undefined && !expired(exp, now);
 }
 
 /**
- * Record a verified request's nonce until `expiresAt` (its ts + the freshness window). True = proceed (first use, or the cache is full
+ * Record a verified request's nonce; `expiresAt` is its ts + the freshness window (the entry is kept KEEP_LONGER_MS beyond it). True = proceed (first use, or the cache is full
  * and the check is skipped: fail open, logged). False = a replay or a malformed nonce. Synchronous, so check-and-insert is atomic.
  */
 export function claimOwnerNonce(mailboxId: string, nonce: string, expiresAt: number, now: number): boolean {
