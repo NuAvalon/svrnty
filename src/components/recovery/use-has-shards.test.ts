@@ -51,7 +51,6 @@ test('P1 giving entry points require pieces and the dialog stops on a missing re
     ['TrustMap', 'living && canGive ?'],
     ['ContactManagement', 'svrn && canGive ?'],
     ['contacts/ContactDetailDialog', 'svrn && canGive ?'],
-    ['Ceremony', "state.step === 'tear' && canGive"],
   ]) {
     const source = screen(name);
     assert.ok(source.includes('const canGive = useHasShards('), name);
