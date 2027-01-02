@@ -2,6 +2,7 @@
 // Run: node --import tsx --test src/lib/identity/restore-errors.test.ts
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { Argon2StartTimeout } from '@/lib/crypto/kdf-offthread';
 import { readFileSync } from 'node:fs';
 import { RestoreThrow } from '../crypto/coded-error';
 import { classifyRestoreFailure, RestoreFormatUnrecognized, RestoreStoppedPartway, RestoreStoppedNothingSaved, RestoreMayHaveSaved, RESTORE_MESSAGES, contactsReportLines } from './restore-errors';
@@ -130,6 +131,14 @@ test('R5b a re-hide: a line only when somebody who was here was made private, an
       '1 contact blocked in your backup is now blocked on this device too.',
     ], `hiddenAgainHere ${h}: today's lines exactly`);
     assert.deepEqual(contactsReportLines({ alreadyPresent: 3, hiddenAgainHere: h }), ['3 contacts were already on this device and were kept as they are.']);
+  }
+});
+
+test('R5b the worker that opens the file never started: its own sentence, for every kind of file, never the wrong-password one', () => {
+  for (const ctx of [{}, { v4Vault: true }]) {
+    const f = classifyRestoreFailure(new Argon2StartTimeout(), ctx);
+    assert.equal(f.code, 'argon2-start-timeout');
+    assert.equal(f.message, "Nothing was restored. The part of the app that opens the file didn't start. Close the app, open it again, and try once more.");
   }
 });
 

@@ -4,9 +4,10 @@ import { test, before } from 'node:test';
 import { readFileSync } from 'node:fs';
 import assert from 'node:assert/strict';
 import { sealWithPassword } from '@/lib/crypto/password-envelope';
+import { Argon2StartTimeout } from '@/lib/crypto/kdf-offthread';
 import { MAX_FILE_CHARS, contactBookFile, ContactBookTooLarge } from './book-import';
 import { ownFileBook } from './own-file-export';
-import { SEALED_BOOK_MESSAGES, SealedBookRefused, looksSealed, openSealedBook, namesDifferentOwner, splitMissingKeys, splitUnbindable } from './sealed-book-import';
+import { SEALED_BOOK_MESSAGES, SealedBookRefused, looksSealed, openSealedBook, sealedFailureMessage, namesDifferentOwner, splitMissingKeys, splitUnbindable } from './sealed-book-import';
 
 const PW = 'contacts-export-pass-77';
 const OWNER = 'a'.repeat(64);
@@ -30,6 +31,12 @@ test('B1 looksSealed: a real sealed export is; plain JSON, a bare array, non-JSO
   assert.equal(looksSealed(JSON.stringify({ encrypted: true, salt: 's', iv: 'i' })), false, 'no data');
   assert.equal(looksSealed(JSON.stringify({ encrypted: 'yes', salt: 's', iv: 'i', data: 'd' })), false, 'encrypted must be true');
   assert.equal(looksSealed('{' + 'x'.repeat(MAX_FILE_CHARS + 1)), false, 'over the cap: the plain path refuses it before any parse');
+});
+
+test('B1b the worker that opens it never started: that is said, and not that the file can\'t be read', async () => {
+  const silent = async () => { throw new Argon2StartTimeout(); };
+  assert.equal(await refused(openSealedBook(sealed, PW, MAX_FILE_CHARS, silent as never)), 'not-started');
+  assert.equal(sealedFailureMessage(new SealedBookRefused('not-started')), "Nothing was imported. The part of the app that opens the file didn't start. Close the app, open it again, and try once more.");
 });
 
 test('B2 the right password opens it to the exact plaintext, and the same parser reads it (entries and the named owner)', async () => {

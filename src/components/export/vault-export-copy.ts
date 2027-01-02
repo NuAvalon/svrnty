@@ -8,8 +8,12 @@ import { dbUpgradeBlockedMessage } from '@/lib/db-upgrade-blocked';
 import { BlocksIncompleteError } from '@/lib/trust/block-latch';
 import { BackupWithoutEnvelope, BackupWithoutFileKey } from '@/lib/crypto/recovery-envelope';
 import { keyRefusalLine } from '@/lib/identity/key-epoch-copy';
+import { Argon2StartTimeout } from '@/lib/crypto/kdf-offthread';
 
 export const VAULT_EXPORT_FAILED = "The vault export didn't finish. Try again.";
+
+/** The worker that makes the key never started (Argon2StartTimeout, before any file is made). Opening the app again makes a fresh request for it; trying again on the same page may not. Reviewed copy: do not reword it here. */
+export const VAULT_EXPORT_NOT_STARTED = "No backup was made. The part of the app that encrypts it didn't start. Close the app, open it again, and try once more.";
 
 /**
  * Shown directly under the disabled "Encrypting..." button ONLY when the key derivation is still running VAULT_EXPORT_SLOW_AFTER_MS after Export was pressed, and removed the moment the
@@ -60,6 +64,7 @@ export function vaultExportFailureMessage(err: unknown): string {
   if (refused !== null) return refused;
   const blocked = dbUpgradeBlockedMessage(err);
   if (blocked !== null) return blocked;
+  if (err instanceof Argon2StartTimeout) return VAULT_EXPORT_NOT_STARTED;
   console.error('Vault export failed:', errorTag(err));
   return VAULT_EXPORT_FAILED;
 }

@@ -76,6 +76,7 @@ export type RestoreFailureCode =
   | 'malformed-recovery-words'
   | 'file-lock-refused'
   | 'older-file-for-this-identity'
+  | 'argon2-start-timeout'
   | 'unknown';
 
 export interface RestoreFailure { code: RestoreFailureCode; message: string }
@@ -124,6 +125,8 @@ export const RESTORE_MESSAGES = Object.freeze({
   wrongRecoveryWords: "Those recovery words don't match this backup.",
   fileLockRefused: "This backup file was changed after it was made, or it isn't this identity's file. Your words are right. Nothing was restored.",
   olderFileForThisIdentity: "This identity can't take in an older kind of backup file. Use a backup this app made for it; it opens with your recovery words.",
+  // The worker that makes the key from the password never started, so the file was not opened and nothing was written.
+  notStarted: "Nothing was restored. The part of the app that opens the file didn't start. Close the app, open it again, and try once more.",
   unknown: "Something went wrong and the restore didn't finish.",
 });
 
@@ -160,6 +163,7 @@ export function classifyRestoreFailure(err: unknown, ctx: { v4Vault?: boolean } 
   if (codeOf(err) === 'key-file-does-not-match') return { code: 'key-file-does-not-match', message: RESTORE_MESSAGES.keyFileDoesNotMatch };
   if (codeOf(err) === 'key-file-device-row-does-not-match') return { code: 'key-file-device-row-does-not-match', message: RESTORE_MESSAGES.keyFileDeviceRowDoesNotMatch };
   const thrown = codeOf(err);
+  if (thrown === 'argon2-start-timeout') return { code: thrown, message: RESTORE_MESSAGES.notStarted };
   if (thrown === 'recovery-words-malformed') return { code: 'malformed-recovery-words', message: RESTORE_MESSAGES.malformedRecoveryWords };
   if (thrown === 'recovery-words-wrong') return { code: 'wrong-recovery-words', message: RESTORE_MESSAGES.wrongRecoveryWords };
   if (thrown === 'file-lock-refused') return { code: thrown, message: RESTORE_MESSAGES.fileLockRefused };

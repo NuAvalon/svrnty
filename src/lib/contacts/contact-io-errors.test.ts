@@ -5,6 +5,7 @@
 import { KeysInNoFile } from '@/lib/crypto/recovery-envelope';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { Argon2StartTimeout } from '@/lib/crypto/kdf-offthread';
 import { readFileSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -63,6 +64,14 @@ test('C4 import: the sentence AND the password prompt come from the error\'s typ
   assert.deepEqual(importFailureView(new SyntaxError('Unexpected token')), { message: SEALED_BOOK_MESSAGES.malformed, needsPassword: false });
   assert.deepEqual(importFailureView(hostile()), { message: CONTACT_IO_MESSAGES.importUnknown, needsPassword: false });
   shown(importFailureView(hostile()).message);
+});
+
+test('C4b the worker that makes the key never started: both exports say nothing was exported, the import says nothing was imported and keeps the password field', () => {
+  const e = new Argon2StartTimeout();
+  const out = "Nothing was exported. The part of the app that encrypts it didn't start. Close the app, open it again, and try once more.";
+  assert.equal(exportFailureMessage(e), out);
+  assert.equal(keyExportFailureMessage(e), out);
+  assert.deepEqual(importFailureView(e), { message: "Nothing was imported. The part of the app that opens the file didn't start. Close the app, open it again, and try once more.", needsPassword: true });
 });
 
 test('C5 THE TRAP: an error whose TEXT says "password" or "decrypt" does not open the password prompt (the old code string-matched the message)', () => {

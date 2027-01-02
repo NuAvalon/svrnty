@@ -8,7 +8,7 @@ import { join, dirname, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { deriveKeyArgon2id, ARGON2_MAX_MEMORY_COST, ARGON2_MAX_TIME_COST } from './kdf';
 import { handleArgon2Request, ARGON2_BAD_REQUEST, ARGON2_FAILED, type Argon2Response } from './argon2-worker-core';
-import { deriveKeyArgon2idOffThread, type Argon2WorkerLike } from './kdf-offthread';
+import { Argon2StartTimeout, START_TICKS, START_TRIES, deriveKeyArgon2idOffThread, type Argon2WorkerLike } from './kdf-offthread';
 
 const hex = (u: Uint8Array) => Buffer.from(u).toString('hex');
 const PASS = 'pass-phrase-123';
@@ -31,14 +31,19 @@ const req = (pass: string, salt = SALT, params: unknown = P1) => ({
  */
 function fakeWorker(behave: (data: unknown, reply: (res: unknown, transfer?: Transferable[]) => void, w: Argon2WorkerLike) => void, opts: { ready?: boolean } = {}) {
   const log = { posted: [] as ArrayBuffer[][], terminated: 0 };
-  const sendReady = opts.ready !== false;
+  // a real worker says it started as soon as its script has loaded, whether or not it was sent anything; `ready: false` = it fails to start instead
+  let heard: Argon2WorkerLike['onmessage'] = null;
+  let began = false;
   const w: Argon2WorkerLike = {
-    onmessage: null, onerror: null, onmessageerror: null,
+    get onmessage() { return heard; },
+    set onmessage(f) {
+      heard = f;
+      if (f && !began) { began = true; setImmediate(() => { if (opts.ready === false) w.onerror?.({}); else heard?.({ data: { ready: true } }); }); }
+    },
+    onerror: null, onmessageerror: null,
     postMessage(msg, transfer = []) {
       log.posted.push(transfer as ArrayBuffer[]);
       const cloned = structuredClone(msg, { transfer });
-      // a real worker says it started as soon as its script loads, before it handles the request
-      if (sendReady) setImmediate(() => w.onmessage?.({ data: { ready: true } }));
       setImmediate(() => behave(cloned, (res, tr = []) => { const c = structuredClone(res, { transfer: tr }); w.onmessage?.({ data: c }); }, w));
     },
     terminate() { log.terminated++; },
@@ -148,9 +153,10 @@ test('K7 when the worker cannot START (an error event before it said ready, a fa
     const clock = new Promise<never>((_, rej) => { timer = setTimeout(() => rej(new Error('timed out: the call never settled')), ms); });
     return Promise.race([p, clock]).finally(() => clearTimeout(timer));
   };
-  const dead = fakeWorker((_d, _r, w) => w.onerror?.({}), { ready: false });
+  const dead = fakeWorker(() => {}, { ready: false });
   assert.equal(hex(await within(deriveKeyArgon2idOffThread(PASS, SALT, P1, () => dead.w))), KAT_1, 'error event before ready');
   assert.equal(dead.log.terminated, 1);
+  assert.equal(dead.log.posted.length, 0, 'and it was never given the passphrase');
   assert.equal(hex(await deriveKeyArgon2idOffThread(PASS, SALT, P1, () => { throw new Error('blocked by policy'); })), KAT_1, 'factory throws');
   assert.equal(hex(await deriveKeyArgon2idOffThread(PASS, SALT, P1, () => null)), KAT_1, 'no worker available');
   assert.equal(hex(await deriveKeyArgon2idOffThread(PASS, SALT, P1)), KAT_1, 'default factory in node has no Worker global');
@@ -192,6 +198,98 @@ test('K8 the caller\'s salt is not modified, and a salt that is a view onto a bi
   assert.equal(hex(await deriveKeyArgon2idOffThread(PASS, view, P1, () => w)), KAT_1);
   assert.equal(seen, 16, 'exactly the salt bytes cross, not the 64-byte buffer behind the view');
   assert.equal(hex(big), before, 'the caller\'s buffer is untouched');
+});
+
+// ---------- a worker that never says it started ----------
+/** A worker that loads and stays silent: no message, no error. `say` lets a test make it speak later. */
+function silentWorker() {
+  const log = { posted: 0, terminated: 0 };
+  const w: Argon2WorkerLike = { onmessage: null, onerror: null, onmessageerror: null, postMessage() { log.posted++; }, terminate() { log.terminated++; } };
+  return { w, log, say: (data: unknown) => w.onmessage?.({ data }) };
+}
+/** Ticks by hand: `run(n)` gives n of them, letting everything that waits go on between two. */
+function handTicker() {
+  const live = new Set<() => void>();
+  const turn = () => new Promise<void>((r) => setImmediate(r));
+  return {
+    every: (tick: () => void) => { live.add(tick); return () => { live.delete(tick); }; },
+    live,
+    run: async (n: number) => { await turn(); for (let i = 0; i < n; i++) { for (const t of [...live]) t(); await turn(); } },
+  };
+}
+const outcome = (p: Promise<Uint8Array>) => { const o: { key?: string; err?: unknown } = {}; p.then((k) => { o.key = hex(k); }, (e) => { o.err = e; }); return o; };
+
+test('S1 silent in every try: Argon2StartTimeout after exactly START_TRIES x START_TICKS ticks; each worker ended, and NONE was sent anything', async () => {
+  const t = handTicker(); const made: ReturnType<typeof silentWorker>[] = [];
+  const o = outcome(deriveKeyArgon2idOffThread(PASS, SALT, P1, () => { const s = silentWorker(); made.push(s); return s.w; }, t.every));
+  await t.run(START_TRIES * START_TICKS - 1);
+  assert.deepEqual(o, {}, 'one tick before the end it still waits');
+  await t.run(1);
+  assert.ok(o.err instanceof Argon2StartTimeout, `the typed error, got ${String(o.err)}`);
+  assert.equal((o.err as Argon2StartTimeout).code, 'argon2-start-timeout');
+  assert.equal(made.length, START_TRIES);
+  for (const m of made) assert.deepEqual(m.log, { posted: 0, terminated: 1 });
+  assert.equal(t.live.size, 0, 'no ticker is left running');
+});
+
+test('S2 silent once, then a good worker: the known answer, the first one ended and never given the passphrase', async () => {
+  const t = handTicker(); const first = silentWorker(); const good = fakeWorker(realLogic); let n = 0;
+  const o = outcome(deriveKeyArgon2idOffThread(PASS, SALT, P1, () => (n++ === 0 ? first.w : good.w), t.every));
+  await t.run(START_TICKS + 3);
+  assert.equal(o.key, KAT_1);
+  assert.deepEqual(first.log, { posted: 0, terminated: 1 });
+  assert.equal(good.log.posted.length, 1);
+  assert.equal(t.live.size, 0);
+});
+
+test('S3 after "ready" there is no limit: a worker that derives for ten thousand ticks still gives the key', async () => {
+  const t = handTicker(); let answer = () => {};
+  const slow = fakeWorker((d, reply) => { answer = () => realLogic(d, reply); });
+  const o = outcome(deriveKeyArgon2idOffThread(PASS, SALT, P1, () => slow.w, t.every));
+  await t.run(5);
+  assert.equal(t.live.size, 0, 'the ticker ends with "ready"');
+  await t.run(10_000);
+  assert.deepEqual(o, {});
+  answer(); await t.run(1);
+  assert.equal(o.key, KAT_1);
+});
+
+test('S4 a worker that speaks after it was given up is not listened to', async () => {
+  const t = handTicker(); const made: ReturnType<typeof silentWorker>[] = [];
+  const o = outcome(deriveKeyArgon2idOffThread(PASS, SALT, P1, () => { const s = silentWorker(); made.push(s); return s.w; }, t.every));
+  await t.run(START_TICKS);
+  assert.equal(made.length, 2);
+  made[0].say({ ready: true });
+  await t.run(1);
+  assert.equal(made[0].w.onmessage, null);
+  assert.equal(made[0].log.posted + made[1].log.posted, 0, 'the passphrase went to neither');
+  await t.run(START_TICKS);
+  assert.ok(o.err instanceof Argon2StartTimeout);
+});
+
+test('S5 the worker\'s module never loads (the factory never answers): the same limit, and a worker that comes later is ended and gets nothing', async () => {
+  const t = handTicker(); const gives: Array<(w: Argon2WorkerLike) => void> = [];
+  const o = outcome(deriveKeyArgon2idOffThread(PASS, SALT, P1, () => new Promise<Argon2WorkerLike>((r) => { gives.push(r); }), t.every));
+  await t.run(START_TRIES * START_TICKS);
+  assert.ok(o.err instanceof Argon2StartTimeout, `got ${String(o.err)}`);
+  assert.equal(gives.length, START_TRIES);
+  const late = silentWorker(); gives[0](late.w); await t.run(1);
+  assert.deepEqual(late.log, { posted: 0, terminated: 1 });
+});
+
+test('S6 a worker that says something else before "ready" is a failure with the fixed reason, not a retry and not a derivation on this thread', async () => {
+  const t = handTicker(); const s = silentWorker(); let n = 0;
+  const o = outcome(deriveKeyArgon2idOffThread(PASS, SALT, P1, () => { n++; return s.w; }, t.every));
+  await t.run(1); s.say({ ok: true, key: new ArrayBuffer(32) }); await t.run(1);
+  assert.match(String(o.err), new RegExp(ARGON2_FAILED));
+  assert.equal(n, 1);
+  assert.deepEqual(s.log, { posted: 0, terminated: 1 });
+});
+
+test('S7 the limit counts ticks of the page, one second each, never the clock: a page that slept for an hour between two ticks has used up one', () => {
+  const src = readFileSync(join(dirname(fileURLToPath(import.meta.url)), 'kdf-offthread.ts'), 'utf8').split('\n').filter((l) => !/^\s*(\/\/|\*|\/\*)/.test(l)).join('\n');
+  assert.match(src, /setInterval\(tick, START_TICK_MS\)/);
+  assert.ok(!/Date\.now|performance\.now|setTimeout/.test(src));
 });
 
 // ---------- the freeze cannot come back by a side door ----------

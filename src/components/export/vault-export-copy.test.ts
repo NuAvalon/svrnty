@@ -5,8 +5,9 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { KEYLESS_EXPORT, VAULT_EXPORT_FAILED, VAULT_EXPORT_NO_ENVELOPE, VAULT_EXPORT_NO_FILE_KEY, vaultExportFailureMessage } from './vault-export-copy';
+import { KEYLESS_EXPORT, VAULT_EXPORT_FAILED, VAULT_EXPORT_NOT_STARTED, VAULT_EXPORT_NO_ENVELOPE, VAULT_EXPORT_NO_FILE_KEY, vaultExportFailureMessage } from './vault-export-copy';
 import { BackupWithoutEnvelope, BackupWithoutFileKey } from '@/lib/crypto/recovery-envelope';
+import { Argon2StartTimeout } from '@/lib/crypto/kdf-offthread';
 import { DB_UPGRADE_BLOCKED_MESSAGE, DbUpgradeBlocked } from '@/lib/db-upgrade-blocked';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
@@ -48,6 +49,13 @@ test('VE3c the envelope is here and the file key is not: a sentence of its own, 
   const r = quiet(() => vaultExportFailureMessage(new BackupWithoutFileKey()));
   assert.deepEqual([r.out, r.logged], [VAULT_EXPORT_NO_FILE_KEY, []]);
   assert.equal(VAULT_EXPORT_NO_FILE_KEY, "No backup was made. The key on this phone that locks your backups is missing or damaged; your identity itself still works. Trying again won't help. Typing your recovery words on this phone repairs it.");
+});
+
+test('VE3d the worker that encrypts never started: its own sentence, byte for byte, not logged as an unknown failure', () => {
+  const { out, logged } = quiet(() => vaultExportFailureMessage(new Argon2StartTimeout()));
+  assert.equal(out, "No backup was made. The part of the app that encrypts it didn't start. Close the app, open it again, and try once more.");
+  assert.equal(out, VAULT_EXPORT_NOT_STARTED);
+  assert.equal(logged.length, 0);
 });
 
 test('VE4 an unknown failure is logged ONCE and by class and code only: exactly the tag, never the error object or its message', () => {

@@ -7,6 +7,7 @@
 // Run: npx tsx --test src/lib/contacts/contact-io-errors.test.ts
 import { EnvelopeRefused, EnvelopeWrongPassword, MIN_EXPORT_PASSWORD_LENGTH } from '@/lib/crypto/password-envelope';
 import { RESTORE_MESSAGES } from '@/lib/identity/restore-errors';
+import { Argon2StartTimeout } from '@/lib/crypto/kdf-offthread';
 import { dbUpgradeBlockedMessage } from '@/lib/db-upgrade-blocked';
 import { ContactBookTooLarge } from './book-import';
 import { UnreadableContactRows, UNREADABLE_REFUSAL_WORDS } from './unreadable-rows';
@@ -28,6 +29,8 @@ export const CONTACT_IO_MESSAGES = Object.freeze({
   importUnknown: 'The import stopped; some contacts may have been added. Check your contacts before you try again.',
   exportUnknown: "The export didn't finish. Try again.",
   keyExportUnknown: "The key export didn't finish. Try again.",
+  /** The worker that makes the key from the password never started, so no file was made. Opening the app again makes a fresh request for it. */
+  exportNotStarted: "Nothing was exported. The part of the app that encrypts it didn't start. Close the app, open it again, and try once more.",
   privateKeyMissing: "This device doesn't have your private key, so there's nothing to export.",
   /** Keys made from the words and a second secret go into no file. */
   keysInNoFile: "This identity's keys can't be downloaded: no file this app makes holds them. To move it to another phone, use your recovery words and your backup file.",
@@ -45,6 +48,7 @@ export function exportFailureMessage(err: unknown): string {
   if (err instanceof ContactIoRefused && err.code === 'export-password-short') return CONTACT_IO_MESSAGES.exportPasswordShort(MIN_EXPORT_PASSWORD_LENGTH);
   const refused = keyRefusalLine(err, 'export'); // refused before any file is made
   if (refused !== null) return refused;
+  if (err instanceof Argon2StartTimeout) return CONTACT_IO_MESSAGES.exportNotStarted;
   return dbUpgradeBlockedMessage(err) ?? CONTACT_IO_MESSAGES.exportUnknown;
 }
 
@@ -54,6 +58,7 @@ export function keyExportFailureMessage(err: unknown): string {
   if (err instanceof KeysInNoFile) return CONTACT_IO_MESSAGES.keysInNoFile;
   const refused = keyRefusalLine(err, 'export'); // refused before any file is made
   if (refused !== null) return refused;
+  if (err instanceof Argon2StartTimeout) return CONTACT_IO_MESSAGES.exportNotStarted;
   return dbUpgradeBlockedMessage(err) ?? CONTACT_IO_MESSAGES.keyExportUnknown;
 }
 
@@ -62,6 +67,7 @@ export interface ImportFailureView { message: string; needsPassword: boolean }
 /** The import dialog's catch: the sentence AND whether to ask for the password, both from the error's type/code, in that order. */
 export function importFailureView(err: unknown): ImportFailureView {
   if (err instanceof ContactIoRefused && err.code === 'import-password-required') return { message: SEALED_BOOK_MESSAGES.passwordHelper, needsPassword: true };
+  if (err instanceof Argon2StartTimeout) return { message: SEALED_BOOK_MESSAGES.notStarted, needsPassword: true };
   if (err instanceof EnvelopeWrongPassword) return { message: RESTORE_MESSAGES.wrongPassword, needsPassword: true };
   if (err instanceof EnvelopeRefused || err instanceof SyntaxError) return { message: SEALED_BOOK_MESSAGES.malformed, needsPassword: false };
   return { message: CONTACT_IO_MESSAGES.importUnknown, needsPassword: false };
