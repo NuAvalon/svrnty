@@ -24,7 +24,9 @@ import { vaultSecretField, vaultSecretOf } from '../crypto/vault-secret';
 import { fileKeyFromMasterSecret } from '../crypto/file-key';
 import { KeysInNoFile } from '../crypto/recovery-envelope';
 import { decryptKey, readPrivateKey } from 'openpgp';
-import { createVaultContents, packVault } from '../sync/vault';
+import { packVault } from '../sync/vault';
+import { v5FileMaker } from '../sync/vault-v5-test-kit';
+import { v5Body } from '../sync/vault-v5-body';
 import { NeedsBackupFile, restoreIdentityFromSeed, restoreIdentityFromSeedVault } from '../../components/recovery/seedVaultRestore';
 
 const USER = { name: 'Two Halves', email: 'two@x.test' };
@@ -34,15 +36,12 @@ const masterOf = (words: string) => seedPhraseToMasterSecret(words);
 const bundleOf = (vault: KeyVault, words: string) => decryptVault(vault, masterOf(words));
 /** The same envelope with another bundle in it: only somebody with the words can make one. */
 const reseal = async (bundle: PrivateKeyBundle, words: string, fp: string) => (await createKeyVault(bundle, 3, 5, fp, masterOf(words), { createShards: false })).vault;
-let body: Promise<ArrayBuffer> | undefined;
-/** A backup file with this envelope at its end. A restore with the words reads nothing else of it, so the slow password seal is made once (T5 takes a whole real file). */
-async function fileWith(envelope: unknown): Promise<ArrayBuffer> {
-  body ??= packVault(createVaultContents({} as never, { classical: { privateKey: '', passphrase: '' }, pq: null } as never, { contacts: [], edges: [] } as never, {} as never, null), password);
-  const [head, tail] = [new Uint8Array(await body), new TextEncoder().encode(JSON.stringify(envelope))];
-  const out = new Uint8Array(head.length + tail.length);
-  out.set(head);
-  out.set(tail, head.length);
-  return out.buffer;
+type Setup = Awaited<ReturnType<typeof setup>>;
+const makeV5 = v5FileMaker(password);
+/** A genuine backup file (v5) of this identity with this envelope in it. `at`: where the body says its mailbox is. */
+async function fileWith(envelope: unknown, made: Setup, at = { generation: 0, counter: 0 }): Promise<ArrayBuffer> {
+  const contents = { ...made.contents, keys: { ...made.contents.keys, mailbox_auth: { ...at, root: '' } } };
+  return makeV5(v5Body(contents as never), envelope as KeyVault, fileKeyFromMasterSecret(masterOf(made.words), vaultSecretOf(await bundleOf(made.vault, made.words))!));
 }
 const rootHeld = async (fp: string) => { const r = await store.loadMailboxAuthRoot(fp); return r && { generation: r.generation, root: Buffer.from(r.root).toString('hex') }; };
 const hex = (b: Uint8Array) => Buffer.from(b).toString('hex');
@@ -68,7 +67,7 @@ test('T5 sign-up with both halves, then words + file on a clean device: the same
   assert.deepEqual(before.pub, mailboxPublicOf(deriveDeviceMailboxKeypair(masterOf(words), 0, s)));
   assert.equal((await store.loadIdentity(fp)).keys_from, WORDS_AND_SECRET);
 
-  const file = await packVault(contents, password);
+  const file = await fileWith(vault, made);
   await reset();
   const r = await restoreIdentityFromSeedVault(file, words, password, 'lost_locked');
   assert.equal(r.fingerprint, fp);
@@ -94,11 +93,12 @@ test('the chats on this phone open again after a restore with the words, for bot
     return (await listThreads()).length;
   };
   for (const [what, signUp] of Object.entries({ 'words and a second secret': two, 'the words alone': one })) {
-    const { fp, words, vault } = await setup(signUp);
+    const made = await setup(signUp);
+    const { fp, words, vault, contents } = made;
     const before = (await store.loadKey(fp))!.passphrase;
     assert.equal(await chatsWith(before, fp), 0);
     await putThread(thread);
-    const file = await fileWith(vault);
+    const file = signUp === two ? await fileWith(vault, made) : await packVault({ ...contents, recovery: vault } as never, password);
     await reset(); // the identity is gone from this phone, its chats are not
     await restoreIdentityFromSeedVault(file, words, password, 'lost_locked');
     const after = (await store.loadKey(fp))!.passphrase;
@@ -136,9 +136,10 @@ test('T12 the same words with two second secrets: two fingerprints, one id', asy
 });
 
 test('T20 words + file brings back the mailbox root of the generation in the envelope', async () => {
-  const { fp, words, vault } = await setup(two);
+  const made = await setup(two);
+  const { fp, words, vault } = made;
   const bundle = await bundleOf(vault, words);
-  const file = await fileWith(await reseal({ ...bundle, mailbox_generation: 1 }, words, fp));
+  const file = await fileWith(await reseal({ ...bundle, mailbox_generation: 1 }, words, fp), made, { generation: 1, counter: 0 });
   await reset();
   await restoreIdentityFromSeedVault(file, words, password, 'lost_locked');
   assert.deepEqual(await rootHeld(fp), { generation: 1, root: hex(mailboxRootFromMasterSecret(masterOf(words), 1, vaultSecretOf(bundle))) });
@@ -154,7 +155,8 @@ test('T6 the opened envelope decides what the keys are made from: a planted mark
   assert.equal(marksSecret(await store.loadIdentity(plain.fp)), false);
 
   // (b) the keys need a second secret and the envelope has none, or a broken one
-  const { fp, words, vault } = await setup(two);
+  const made = await setup(two);
+  const { fp, words, vault } = made;
   const good = await bundleOf(vault, words);
   const field = good.vault_secret!;
   const bad: Record<string, [unknown, string]> = {
@@ -171,14 +173,15 @@ test('T6 the opened envelope decides what the keys are made from: a planted mark
   await reset();
   const before = await everyRow();
   for (const [what, [value, code]] of Object.entries(bad)) {
-    const file = await fileWith(await reseal({ ...good, vault_secret: value as string }, words, fp));
+    const file = await fileWith(await reseal({ ...good, vault_secret: value as string }, words, fp), made);
     await assert.rejects(restoreIdentityFromSeedVault(file, words, password, 'lost_locked'), { code }, what);
     assert.deepEqual(await everyRow(), before, `${what}: nothing written`);
   }
 });
 
 test('T6 the claim is the envelope\'s own: another fingerprint in it, none, or another public key stops the restore before any write, though the words and the second secret are right', async () => {
-  const { fp, words, vault } = await setup(two);
+  const made = await setup(two);
+  const { fp, words, vault } = made;
   const good = await bundleOf(vault, words);
   await reset();
   const before = await everyRow();
@@ -187,15 +190,16 @@ test('T6 the claim is the envelope\'s own: another fingerprint in it, none, or a
   for (const [what, change] of Object.entries({
     'another fingerprint': { identity_fingerprint: 'ab'.repeat(32) }, 'no fingerprint': { identity_fingerprint: undefined }, 'another public key': { pq_signing_public_key: other.toString('base64') },
   })) {
-    const file = await fileWith(await reseal({ ...good, ...change }, words, fp));
+    const file = await fileWith(await reseal({ ...good, ...change }, words, fp), made);
     await assert.rejects(restoreIdentityFromSeedVault(file, words, password, 'lost_locked'), Error, what);
     assert.deepEqual(await everyRow(), before, `${what}: nothing written`);
   }
 });
 
 test('the file key is written last, at the sign-up and in the restore: stopped at any write before it, it isn\'t there, and the same restore again completes it', async (t) => {
-  const { fp, words, vault } = await setup(two);
-  const file = await fileWith(vault);
+  const made = await setup(two);
+  const { fp, words, vault } = made;
+  const file = await fileWith(vault, made);
   const isFileKey = (v: unknown) => String((v as { key?: unknown } | null)?.key).startsWith('file_key:');
   /** The order of the writes, and a stop at the n-th. */
   const watched = async (stopAt: number, run: () => Promise<unknown>) => {
@@ -229,8 +233,9 @@ test('the file key is written last, at the sign-up and in the restore: stopped a
 });
 
 test('T14 with the words typed the envelope of the file replaces the one here: the words have just opened it', async () => {
-  const { fp, words, vault } = await setup(two);
-  const file = await fileWith(vault);
+  const made = await setup(two);
+  const { fp, words, vault } = made;
+  const file = await fileWith(vault, made);
   await store.storeVault(fp, { ...vault, encrypted_keys: 'dead' });
   await restoreIdentityFromSeedVault(file, words, password, 'lost_locked');
   assert.deepEqual(await store.loadVault(fp), vault);
@@ -254,8 +259,9 @@ test('T10 switch off: no second secret in the envelope, no mark, and the keys of
 });
 
 test('T18 the row has lost both marks: with a second secret in the envelope it is still no "older" identity, and another mailbox root is refused', async () => {
-  const { fp, words, vault } = await setup(two);
-  const file = await fileWith(vault);
+  const made = await setup(two);
+  const { fp, words, vault } = made;
+  const file = await fileWith(vault, made);
   const row = await store.loadIdentity(fp);
   delete row.seed_derived;
   await store.storeIdentity(fp, row, 'words');
@@ -302,12 +308,13 @@ test('T16 the file store: a second secret broken before it is stored stops the s
 });
 
 test('T11 a restore with the words wipes the second secret it took out of the envelope, after a success and after a refusal', async (t) => {
-  const { fp, words, vault } = await setup(two);
+  const made = await setup(two);
+  const { fp, words, vault } = made;
   const good = await bundleOf(vault, words);
   const other = vaultSecretField(new Uint8Array(32).fill(3));
   const cases = { success: good.vault_secret!, refusal: other };
   for (const [what, field] of Object.entries(cases)) {
-    const file = await fileWith(what === 'success' ? vault : await reseal({ ...good, vault_secret: field }, words, fp));
+    const file = await fileWith(what === 'success' ? vault : await reseal({ ...good, vault_secret: field }, words, fp), made);
     await reset();
     const taken: Uint8Array[] = [];
     const from = Uint8Array.from;

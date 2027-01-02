@@ -407,8 +407,8 @@ test('O14 fail closed: a carried record that does not parse, a stored record tha
 
 test('O10 wiring: the vault member is read for export (an unreadable one is NOT sent as none), carried next to the beacon, and applied by the restore after the contacts; nothing else touches it', () => {
   const code = noComments(clientStore());
-  const imp = /export async function importVaultContentsReport\([\s\S]*?\n\}\n/.exec(code)?.[0] ?? '';
-  assert.ok(imp.length > 500, 'importVaultContentsReport found');
+  const imp = /export async function bringListsBack\([\s\S]*?\n\}\n/.exec(code)?.[0] ?? '';
+  assert.ok(imp.length > 500, 'bringListsBack found');
   assert.match(imp, /restoreCarriedOutboundPasses\(/, 'the restore applies the member');
   assert.ok(imp.indexOf('restoreCarriedOutboundPasses(') > imp.indexOf('restoreVaultContacts('), 'after the contacts (it needs their count)');
   assert.match(imp, /outbound/, 'the report carries the outcome');

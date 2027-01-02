@@ -1,17 +1,23 @@
-// Both seed routes restore keys only. Contacts and preferences need the vault body.
+// The words alone, and the words with a v4 file, restore keys only. The words with a v5 file (sync/vault-v5.ts) restore everything: it opens with them, without its password.
 import type { DeviceMailboxPublic } from '@/lib/identity/device-mailbox';
 import { seedGenesis } from '@/lib/identity/seed-genesis';
 import { deriveIdentityKeyMaterial, encodeSeedDocument } from '@/lib/identity/seed-keys';
 import { madeFromWords, WORDS_AND_SECRET } from '@/lib/identity/keys-from';
 import { vaultSecretOf } from '@/lib/crypto/vault-secret';
 import { keepFileKey } from '@/lib/crypto/file-key';
+import { OlderFileForThisIdentity } from '@/lib/crypto/recovery-envelope';
+import { envelopeOfV5, FileLockRefused, isV5File, openV5 } from '@/lib/sync/vault-v5';
+import { readV5Body } from '@/lib/sync/vault-v5-body';
+import { contactRecordToEdge } from '@/lib/trust/contact-edge';
+import { ownerHasVerified } from '@/lib/trust/trust-recipe';
 import { isTwoHalfKeysLive } from '@/lib/claim-gates';
 import { mailboxRootFromMasterSecret, MAX_MAILBOX_INDEX } from '@/lib/crypto/mailbox-auth-seed';
 import { equalBytes } from '@noble/curves/utils.js';
+import { bytesToHex } from '@noble/hashes/utils.js';
 import { readPrivateKey, decryptKey, type PrivateKey } from 'openpgp';
-import { RestoreThrow } from '@/lib/crypto/coded-error';
+import { RestoreThrow, type RestoreThrowCode } from '@/lib/crypto/coded-error';
 import { extractRecoveryVault } from '@/lib/sync/vault';
-import { createKeyVault, decryptVault, isLegacyHexPhrase, seedPhraseToMasterSecret, type KeyVault, type PrivateKeyBundle } from '@/lib/crypto/recovery';
+import { createKeyVault, decryptVault, isLegacyHexPhrase, recoverFromShardsReported, seedPhraseToMasterSecret, type KeyVault, type PrivateKeyBundle, type RecoveryReport, type Shard } from '@/lib/crypto/recovery';
 import { durableFromSeedBundle } from '@/lib/identity/restore-durable';
 import { RELAY_NEUTRAL_USER_ID } from '@/lib/relay/relay-public-key';
 import {
@@ -22,6 +28,8 @@ import {
   storePQKeys,
   renewInstall,
   loadIdentity,
+  madeAtOf,
+  restoreCarriedMailboxRoot,
   storeMailboxAuthRootFromWords,
   storeFileKey,
   loadMailboxAuthRoot,
@@ -33,8 +41,13 @@ import {
   setActiveFingerprint,
   initSessionKey,
   assertRestoreKeepsOwnerDomain,
+  assertFileKeyBeforeRestore,
+  bringListsBack,
+  getAllContacts,
+  type ListsReport,
 } from '@/lib/identity/client-store';
 import {
+  fingerprintMatchesKey,
   reconstructCanonicalIdentityForRestore,
   deriveNextAuthorityCommitment,
 } from '@/lib/identity/fingerprint';
@@ -67,6 +80,8 @@ export type SeedVaultRestoreResult = {
   };
   fingerprint: string;
   pqSecretsRecovered: boolean;
+  /** A v5 file brought the lists back too. Without it only the keys came back. */
+  lists?: ListsReport & { verifiedByFile: number };
 };
 
 export type RecoveryAnswer = 'lost_locked' | 'compromised';
@@ -108,6 +123,8 @@ async function isOlderIdentityHere(fingerprint: string, masterSecret: Uint8Array
   }
 }
 
+const textOr = (x: unknown, or: string): string => (typeof x === 'string' && x.trim() ? x.trim() : or);
+
 /** `twoHalfKeys`: the switch, handed in by tests. */
 export async function restoreIdentityFromSeed(
   phrase: string, newPassphrase: string, answer: RecoveryAnswer, twoHalfKeys: boolean = isTwoHalfKeysLive(),
@@ -122,8 +139,27 @@ export async function restoreIdentityFromSeedVault(
   return restoreSeed(data, phrase, newPassphrase, answer, false); // reading a file with the second secret isn't switched
 }
 
+/**
+ * A v5 file and enough recovery pieces: they give the secret behind the words, and from there it is the same road. `leftOut` names the pieces that didn't fit; it is never dropped.
+ * No screen calls it: the one that does needs a sentence for each refusal first (recovery-wiring.test.ts holds that).
+ */
+export async function restoreIdentityFromPieces(
+  data: ArrayBuffer, pieces: Shard[], newPassphrase: string, answer: RecoveryAnswer,
+): Promise<SeedVaultRestoreResult & { leftOut: RecoveryReport['left_out'] }> {
+  const { masterSecret, left_out: leftOut } = await recoverFromShardsReported(envelopeOfV5(data), pieces);
+  if (!masterSecret) throw new RestoreThrow('vault-recovery-unreadable', 'A v5 file whose envelope holds no second secret.');
+  return { ...await restoreSeed(data, masterSecret, newPassphrase, answer, false), leftOut };
+}
+
 async function restoreSeed(
-  data: ArrayBuffer | null, phrase: string, newPassphrase: string, answer: RecoveryAnswer, twoHalfKeys: boolean,
+  data: ArrayBuffer | null, words: string | Uint8Array, newPassphrase: string, answer: RecoveryAnswer, twoHalfKeys: boolean,
+): Promise<SeedVaultRestoreResult> {
+  if (typeof words === 'string') return restoreWith(data, words, () => seedPhraseToMasterSecret(words), newPassphrase, answer, twoHalfKeys);
+  try { return await restoreWith(data, null, () => words, newPassphrase, answer, twoHalfKeys); } finally { words.fill(0); }
+}
+
+async function restoreWith(
+  data: ArrayBuffer | null, phrase: string | null, secretOf: () => Uint8Array, newPassphrase: string, answer: RecoveryAnswer, twoHalfKeys: boolean,
 ): Promise<SeedVaultRestoreResult> {
   // Generation zero is also held by the stolen phone. Never reuse it for an
   // unlocked or uncertain loss. Until part B that case needs a new identity.
@@ -131,21 +167,29 @@ async function restoreSeed(
   if (typeof newPassphrase !== 'string' || newPassphrase.length < 12) {
     throw new Error('Set a device passphrase (at least 12 characters) to protect your recovered keys at rest.');
   }
-  const legacy = isLegacyHexPhrase(phrase);
+  const legacy = phrase !== null && isLegacyHexPhrase(phrase);
   // The words can't tell whether their identity has a second secret. Alone they would quietly make OTHER keys, so with such identities about they are not enough.
   if (!data && (legacy || twoHalfKeys)) throw new NeedsBackupFile();
   let unlocked: PrivateKey | undefined;
   let vaultSecret: Uint8Array | undefined;
-  const _ms = seedPhraseToMasterSecret(phrase);
+  let fileRoot: Uint8Array | undefined;
+  const v5 = data !== null && isV5File(data);
+  // A v5 file opens with recovery WORDS, so it gets their sentences. Any other error goes on as it is.
+  const saidOfWords = (code: RestoreThrowCode, words: RestoreThrowCode) => (e: unknown): Promise<never> =>
+    Promise.reject(v5 && (e as { code?: unknown } | null)?.code === code ? new RestoreThrow(words, 'The recovery words do not fit.') : e);
+  const _ms = await (async () => secretOf())().catch(saidOfWords('recovery-code-malformed', 'recovery-words-malformed'));
   try {
     let kv: KeyVault;
     let document: FirstDocument | undefined;
     let bundle: PrivateKeyBundle;
     if (data) {
-      kv = extractRecoveryVault(data);
-      bundle = await decryptVault(kv, _ms);
+      kv = v5 ? envelopeOfV5(data) : extractRecoveryVault(data);
+      bundle = await decryptVault(kv, _ms).catch(saidOfWords('recovery-code-wrong', 'recovery-words-wrong'));
       // Only the words can seal the bundle, so it decides what the keys are made from; never a row, never the file's identity.
       vaultSecret = vaultSecretOf(bundle);
+      if (v5 && !vaultSecret) throw new RestoreThrow('vault-recovery-unreadable', 'A v5 file whose envelope holds no second secret.');
+      // An older file with a second secret: no app ever made one.
+      if (!v5 && vaultSecret) throw new OlderFileForThisIdentity();
       if (vaultSecret) {
         // Such an envelope holds no keys: the words and the second secret make them. Whatever it says about a secret key is not used.
         const { privateKey, passphrase, pq, fingerprint: made } = await seedGenesis(_ms, vaultSecret);
@@ -191,6 +235,12 @@ async function restoreSeed(
       claimedFingerprint: bundle.identity_fingerprint ?? '',
     });
 
+    // The LOCK over the whole file, with the key the words and the second secret make, and only then the body. Its keys have to be the ones just made.
+    const body = v5 ? readV5Body(await keepFileKey(_ms, vaultSecret!, (fileKey) => openV5(data, fileKey))) : undefined;
+    if (body === null || (body && (body.fingerprint !== fingerprint || !(await fingerprintMatchesKey(fingerprint, body.identity.identity.public_key, {
+      kem_public_key: body.identity.post_quantum?.kem_public_key, sig_public_key: body.identity.post_quantum?.sig_public_key,
+    }))))) throw new FileLockRefused();
+
     const durable = durableFromSeedBundle(bundle, fingerprint);
     const derived = bundle.seed_derived === true || !legacy || vaultSecret !== undefined;
     if (data && derived) {
@@ -215,14 +265,19 @@ async function restoreSeed(
     if (![generation, counter].every(n => Number.isInteger(n) && n >= 0 && n <= MAX_MAILBOX_INDEX)) {
       throw new RestoreThrow('invalid-mailbox-index', 'Invalid mailbox generation or counter');
     }
+    // The mailbox's address is made from both numbers, and only the envelope's are sealed under the words: a body with another number would send this phone to a mailbox nobody writes to.
+    // Nothing moves the counter today, so no genuine file differs. The change that first moves it has to say here how a later number is proved. A file without links names no place (readV5Body).
+    const at = body?.members.mailbox_at;
+    if (at && (at.generation !== generation || at.counter !== counter)) throw new FileLockRefused();
     const next_authority_commitment = deriveNextAuthorityCommitment(_ms, durable.nextCommitmentEpoch);
     const identity: SeedVaultRestoreResult['identity'] = {
       ...(derived ? { seed_derived: true as const } : {}),
       version: '1.0',
-      created_at: new Date().toISOString(),
+      // The envelope is from the sign-up; the body has today's name. Nothing of it goes under a signature or into the keys.
+      created_at: typeof body?.identity.created_at === 'string' && Number.isFinite(Date.parse(body.identity.created_at)) ? body.identity.created_at : new Date().toISOString(),
       identity: {
-        name,
-        email,
+        name: textOr(body?.identity.identity.name, name),
+        email: textOr(body?.identity.identity.email, email),
         fingerprint,
         public_key: publicKey,
       },
@@ -246,6 +301,7 @@ async function restoreSeed(
     // Never write this owner under a different passphrase than the rows already here. This path always re-derives the session,
     // so the typed passphrase is the only one that counts.
     await assertRestoreKeepsOwnerDomain(fingerprint, newPassphrase, 'always-derives');
+    if (vaultSecret) await keepFileKey(_ms, vaultSecret, (fileKey) => assertFileKeyBeforeRestore(fingerprint, newPassphrase, fileKey));
     if (document) await assertOwnDocumentBeforeRestore(fingerprint, newPassphrase, document);
 
     // An identity with a second secret is never an older one, whatever a file did to the row's marks: the words alone never give its fingerprint.
@@ -257,16 +313,19 @@ async function restoreSeed(
       await initSessionKey(newPassphrase);
       if (document) await storeOwnDocument(fingerprint, document);
 
-      // Keep the current counter and recheck in case another tab inserted a root during unlock.
-      const added = await storeMailboxAuthRootFromWords(fingerprint, { root, generation, counter });
-      if (added === 'exists') {
-        const held = await loadMailboxAuthRoot(fingerprint);
-        try {
-          if (!held || (!older && (held.generation !== generation || !equalBytes(held.root, root)))) {
-            throw new RestoreThrow('mailbox-generation-mismatch', 'Mailbox generation mismatch');
+      if (body) fileRoot = root.slice(); // it goes in LAST, after the links: a phone that collects mail without its passes has each letter refused and deleted at the relay
+      else {
+        // Keep the current counter and recheck in case another tab inserted a root during unlock.
+        const added = await storeMailboxAuthRootFromWords(fingerprint, { root, generation, counter });
+        if (added === 'exists') {
+          const held = await loadMailboxAuthRoot(fingerprint);
+          try {
+            if (!held || (!older && (held.generation !== generation || !equalBytes(held.root, root)))) {
+              throw new RestoreThrow('mailbox-generation-mismatch', 'Mailbox generation mismatch');
+            }
+          } finally {
+            held?.root.fill(0);
           }
-        } finally {
-          held?.root.fill(0);
         }
       }
     } finally {
@@ -281,16 +340,32 @@ async function restoreSeed(
     await storeKey(fingerprint, armoredKey, keyPassphrase);
     await storeVault(fingerprint, kv);
     await storeIdentity(fingerprint, identity, vaultSecret ? WORDS_AND_SECRET : 'words');
+    let lists: SeedVaultRestoreResult['lists'];
+    if (body && fileRoot) {
+      const report = await bringListsBack(fingerprint, { trustGraph: body.trustGraph, sync: body.sync, keys: body.members }, {
+        mailboxRoot: { generation, counter, root: bytesToHex(fileRoot) }, seedDerived: true, envelopeHere: true,
+      });
+      // No links in the file: they are gone for good, and no later unlock makes a root for this identity. So it goes in now, in one commit with the mark that says so: with the
+      // mark letters under an unknown pass are held, and new links work. Links that were REFUSED leave it out: the same file can still bring them.
+      if (report.links.state === 'missing' && report.mailboxRoot === 'missing') {
+        report.mailboxRoot = await restoreCarriedMailboxRoot(fingerprint, { generation, counter, root: bytesToHex(fileRoot) }, madeAtOf(body.sync), undefined, 'missing');
+      }
+      const carried = (body.trustGraph as { contacts?: unknown }).contacts;
+      const inFile = new Set((Array.isArray(carried) ? carried : []).map((c: { fingerprint?: unknown } | null) => c?.fingerprint));
+      const book = await getAllContacts(fingerprint).catch(() => []); // the lists are in: a failed count must not fail the restore
+      lists = { ...report, verifiedByFile: book.filter((c) => inFile.has(c.fingerprint) && ownerHasVerified(contactRecordToEdge(c))).length };
+    }
     // Last, as at sign-up: a phone that holds the file key holds this identity whole. Stopped before it, the words are asked for again and complete it.
     if (vaultSecret) await keepFileKey(_ms, vaultSecret, (fileKey) => storeFileKey(fingerprint, fileKey));
-    // R2a: a seed-only restore does not carry the delivery-receipt choice, so it is UNKNOWN here: the owner is asked once and no receipts go out until they answer.
-    await markDeliveryDefaultUnknown(fingerprint);
+    // R2a: a seed-only restore does not carry the delivery-receipt choice, so it is UNKNOWN here: the owner is asked once and no receipts go out until they answer. A v5 file carries it.
+    if (!body) await markDeliveryDefaultUnknown(fingerprint);
     await setActiveFingerprint(fingerprint);
 
-    return { identity, fingerprint, pqSecretsRecovered: true };
+    return { identity, fingerprint, pqSecretsRecovered: true, ...(lists ? { lists } : {}) };
   } finally {
     _ms.fill(0);
     vaultSecret?.fill(0);
+    fileRoot?.fill(0);
     // OpenPGP.js 6.1.1 provides this on PrivateKey but omits it from the declarations.
     (unlocked as (PrivateKey & { clearPrivateParams(): void }) | undefined)?.clearPrivateParams();
   }

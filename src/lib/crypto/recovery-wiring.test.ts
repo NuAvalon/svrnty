@@ -244,10 +244,16 @@ test('W6 refusals carry no data and checkPieces names index + reason only; and n
   // the guard: the only callers of recoverFromShards are in src/lib/crypto and the vault selftest. A screen that starts calling it must map
   // recovery-pieces-insufficient / recovery-pieces-search-too-large (and recovery-code-wrong) to a sentence, by code, in classifyRestoreFailure.
   const SRC = resolve(__dirname, '..', '..');
-  const hits: string[] = [];
-  const walk = (dir: string) => { for (const n of readdirSync(dir)) { const p = join(dir, n); if (statSync(p).isDirectory()) { if (n !== 'node_modules') walk(p); } else if (/\.(ts|tsx)$/.test(n) && !/\.(test|spec|selftest)\.tsx?$/.test(n)) { const code = readFileSync(p, 'utf8').replace(/\/\*[\s\S]*?\*\//g, '').replace(/\/\/.*$/gm, ''); if (/\brecoverFromShards(Reported)?\(/.test(code)) hits.push(p.slice(SRC.length + 1)); } } };
+  const hits: string[] = [], viaFile: string[] = [];
+  let seen = 0;
+  const walk = (dir: string) => { for (const n of readdirSync(dir)) { const p = join(dir, n); if (statSync(p).isDirectory()) { if (n !== 'node_modules') walk(p); } else if (/\.(ts|tsx)$/.test(n) && !/\.(test|spec|selftest)\.tsx?$/.test(n)) { seen++; const code = readFileSync(p, 'utf8').replace(/\/\*[\s\S]*?\*\//g, '').replace(/\/\/.*$/gm, ''); if (/\brecoverFromShards(Reported)?\(/.test(code)) hits.push(p.slice(SRC.length + 1)); if (/\brestoreIdentityFromPieces\b/.test(code)) viaFile.push(p.slice(SRC.length + 1)); } } };
   walk(SRC);
-  assert.deepEqual(hits.sort(), ['lib/crypto/recovery.ts'], 'a new caller of recoverFromShards: give the new refusal codes a screen sentence (classifyRestoreFailure + a copy row) before this guard is updated');
+  const inSrc = seen;
+  walk(join(SRC, '..', 'app'));
+  assert.ok(seen > inSrc + 20, `control: app/ was walked too (${seen - inSrc})`);
+  // seedVaultRestore.ts is no screen: its restoreIdentityFromPieces hands the refusals and the left-out pieces on. So nobody may name THAT one either until the sentences are there.
+  assert.deepEqual(hits.sort(), ['components/recovery/seedVaultRestore.ts', 'lib/crypto/recovery.ts'], 'a new caller of recoverFromShards: give the new refusal codes a screen sentence (classifyRestoreFailure + a copy row) before this guard is updated');
+  assert.deepEqual(viaFile, ['components/recovery/seedVaultRestore.ts'], 'a caller of restoreIdentityFromPieces: the same sentences first, and it has to show leftOut');
 });
 
 test('P1 no split for explicit opt-out or seed-derived material, even with invalid split parameters', async () => {

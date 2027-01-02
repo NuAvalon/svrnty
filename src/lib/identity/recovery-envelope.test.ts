@@ -4,12 +4,10 @@
 import 'fake-indexeddb/auto';
 import { beforeEach, test } from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
 import * as store from './client-store';
 import { WORDS_AND_SECRET } from './keys-from';
 import { mintFixtureOwner, type FixtureOwner } from './owner-keys-test-fixture';
-import { BackupWithoutEnvelope, BackupWithoutFileKey, isKeyVaultLike } from '../crypto/recovery-envelope';
-import { RESTORE_MESSAGES } from './restore-errors';
+import { BackupWithoutEnvelope, BackupWithoutFileKey, isKeyVaultLike, OlderFileForThisIdentity } from '../crypto/recovery-envelope';
 import { createShards, generateMasterSecret } from '../crypto/recovery';
 
 const PASS = 'recovery-envelope-passphrase';
@@ -35,8 +33,8 @@ async function owner(kind: 'words' | typeof WORDS_AND_SECRET): Promise<FixtureOw
   await store.storeKey(o.fingerprint, o.classical.privateKey, o.classical.passphrase);
   return o;
 }
-/** The two roads on which a file's envelope comes in without the words having been typed. Both answer with `noWayBackByWords`. */
-const roads: Record<string, (o: FixtureOwner, vault: unknown, extra?: object) => Promise<{ noWayBackByWords?: true }>> = {
+/** The two roads on which a file's envelope comes in without the words having been typed. */
+const roads: Record<string, (o: FixtureOwner, vault: unknown, extra?: object) => Promise<unknown>> = {
   'a plain backup': (o, vault, extra) => store.importAll({ version: '1.0', exported_at: WHEN, identity: { ...o.identity, ...extra }, contacts: [], vault } as never),
   'a backup by password': (o, vault, extra) => store.importVaultContentsReport({ version: '1.0', exported_at: WHEN, identity: { ...o.identity, ...extra }, contacts: [], trustGraph: { contacts: [] }, keys: {}, recovery: vault } as never, o.fingerprint),
 };
@@ -150,10 +148,13 @@ test('T13 and T19: the app locks while the envelope is read: no "no envelope", a
   const o = await owner(WORDS_AND_SECRET);
   await store.storeVault(o.fingerprint, HERE);
   await lockedAtRead(1, async () => { await assert.rejects(store.readFileLockParts(o.fingerprint), /Session locked/); });
-  const named = { ...o, identity: { ...o.identity, identity: { ...o.identity.identity, name: 'from the file' } } };
+  await store.initSessionKey(PASS);
+  const w = await owner('words');
+  await store.storeVault(w.fingerprint, HERE);
+  const named = { ...w, identity: { ...w.identity, identity: { ...w.identity.identity, name: 'from the file' } } };
   for (const [road, bring] of Object.entries(roads)) {
     await store.initSessionKey(PASS);
-    const reads = await lockedAtRead(0, async () => { await bring(o, FILE); });
+    const reads = await lockedAtRead(0, async () => { await bring(w, FILE); });
     assert.ok(reads > 0, 'control');
     for (let n = 1; n <= reads; n++) {
       await store.initSessionKey(PASS);
@@ -166,48 +167,45 @@ test('T13 and T19: the app locks while the envelope is read: no "no envelope", a
 });
 
 for (const [road, bring] of Object.entries(roads)) {
-  test(`T14 ${road}: an envelope that is here stays, for both kinds; with none here the file's comes in`, async () => {
-    for (const kind of ['words', WORDS_AND_SECRET] as const) {
-      const o = await owner(kind);
-      await store.storeVault(o.fingerprint, HERE);
-      const r = await bring(o, FILE);
-      assert.deepEqual(await store.loadVault(o.fingerprint), HERE, `${kind}: stays`);
-      assert.equal(r.noWayBackByWords, undefined);
-      for (const [what, make] of Object.entries(none)) {
-        await make(o.fingerprint);
-        // A row this session's key doesn't open stops every restore earlier, before any write (restore-domain.ts), so there is nothing to replace.
-        if (road === 'a plain backup' && /decrypt|base64/.test(what)) {
-          const before = await dump();
-          await assert.rejects(bring(o, FILE), { code: 'restore-domain' }, what);
-          assert.deepEqual(await dump(), before);
-          continue;
-        }
-        assert.equal((await bring(o, FILE)).noWayBackByWords, undefined);
-        assert.deepEqual(await store.loadVault(o.fingerprint), FILE, `${kind}, ${what}: the file's comes in`);
+  test(`T14 ${road}: an envelope that is here stays; with none here the file's comes in`, async () => {
+    const o = await owner('words');
+    await store.storeVault(o.fingerprint, HERE);
+    await bring(o, FILE);
+    assert.deepEqual(await store.loadVault(o.fingerprint), HERE, 'stays');
+    for (const [what, make] of Object.entries(none)) {
+      await make(o.fingerprint);
+      // A row this session's key doesn't open stops every restore earlier, before any write (restore-domain.ts), so there is nothing to replace.
+      if (road === 'a plain backup' && /decrypt|base64/.test(what)) {
+        const before = await dump();
+        await assert.rejects(bring(o, FILE), { code: 'restore-domain' }, what);
+        assert.deepEqual(await dump(), before);
+        continue;
       }
+      await bring(o, FILE);
+      assert.deepEqual(await store.loadVault(o.fingerprint), FILE, `${what}: the file's comes in`);
     }
   });
 
   test(`T19 ${road}: the envelope row can't be read: the restore stops with nothing written`, async () => {
-    const o = await owner(WORDS_AND_SECRET);
+    const o = await owner('words');
     await store.storeVault(o.fingerprint, HERE);
     const before = await dump();
     await failingRead(async () => { await assert.rejects(bring({ ...o, identity: { ...o.identity, identity: { ...o.identity.identity, name: 'from the file' } } }, FILE)); });
     assert.deepEqual(await dump(), before);
   });
 
-  test(`${road} for words and a secret without an envelope, on a device that has none: restored, and the report says that the words can't`, async () => {
-    const mark = { keys_from: WORDS_AND_SECRET };
-    const o = await mintFixtureOwner();
-    for (const nothing of [undefined, null, { encrypted_keys: 'x' }]) assert.equal((await bring(o, nothing, mark)).noWayBackByWords, true);
-    assert.ok(await store.loadIdentity(o.fingerprint), 'the identity is here');
-    await store.storeVault(o.fingerprint, HERE);
-    assert.equal((await bring(o, undefined, mark)).noWayBackByWords, undefined, 'one is here: nothing to say');
-    const words = await mintFixtureOwner();
-    assert.equal((await bring(words, undefined)).noWayBackByWords, undefined, 'words alone: nothing to say');
-    const held = await owner(WORDS_AND_SECRET);
-    assert.equal((held.identity as { keys_from?: string }).keys_from, undefined, 'control: this file says nothing of a second secret');
-    assert.equal((await bring(held, undefined)).noWayBackByWords, true, 'the stored row decides, not the file');
+  test(`${road} for words and a secret: refused with nothing written, whatever envelope is here or in the file`, async () => {
+    const o = await owner(WORDS_AND_SECRET);
+    const words = await owner('words');
+    for (const here of [undefined, HERE]) {
+      if (here) await store.storeVault(o.fingerprint, here);
+      const before = await dump();
+      for (const inFile of [undefined, FILE]) {
+        await assert.rejects(bring(o, inFile), OlderFileForThisIdentity, 'the row says it');
+        await assert.rejects(bring(words, inFile, { keys_from: WORDS_AND_SECRET }), OlderFileForThisIdentity, 'the file says it');
+      }
+      assert.deepEqual(await dump(), before);
+    }
   });
 }
 
@@ -251,12 +249,8 @@ async function dump(): Promise<Record<string, unknown[]>> {
   return out;
 }
 
-test('the shape of an envelope, and the sentence on both restore screens', () => {
+test('the shape of an envelope', () => {
   assert.equal(isKeyVaultLike(HERE), true);
   for (const field of ['encrypted_keys', 'iv', 'auth_tag', 'master_secret_hash']) assert.equal(isKeyVaultLike({ ...HERE, [field]: undefined }), false, field);
   for (const x of [null, undefined, 'x', 1, {}]) assert.equal(isKeyVaultLike(x), false);
-  const s = readFileSync(new URL('../../components/SoverentityFrontend.tsx', import.meta.url), 'utf8');
-  assert.equal(s.split('noWayBackByWords').length - 1, 2);
-  assert.equal(s.split('RESTORE_MESSAGES.wordsCantBringBack').length - 1, 2);
-  assert.equal(RESTORE_MESSAGES.wordsCantBringBack, "Restored with your password. This file doesn't hold the part your recovery words open, so your words can't bring this identity back from this file. This phone can't make a new backup either.");
 });

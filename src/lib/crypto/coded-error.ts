@@ -7,6 +7,8 @@ export type RestoreThrowCode =
   | 'mailbox-generation-mismatch'
   | 'seed-backup-identity-mismatch'
   | 'invalid-mailbox-index'
+  | 'recovery-words-wrong'       // the same for a backup file without keys, which opens with the recovery words only
+  | 'recovery-words-malformed'   // not 24 words of the list whose check fits
   | 'recovery-code-wrong'        // the recovery code opened nothing: the hash of its master secret is not the backup's
   | 'recovery-code-malformed'    // the recovery code is not in the form of 64 hex characters
   | 'vault-legacy-v2'            // an old format this app no longer opens

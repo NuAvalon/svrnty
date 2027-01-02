@@ -109,6 +109,8 @@ import { isKeyVaultLike } from '../crypto/recovery-envelope';
 
 // --- Magic bytes ---
 const MAGIC_V4 = new Uint8Array([0x53, 0x56, 0x52, 0x4e, 0x54, 0x59, 0x00, 0x04]); // "SVRNTY\0\4"
+/** "SVRNTY\0\5": made and opened in vault-v5.ts. */
+export const MAGIC_V5 = new Uint8Array([0x53, 0x56, 0x52, 0x4e, 0x54, 0x59, 0x00, 0x05]);
 const MAGIC_V3 = new Uint8Array([0x53, 0x56, 0x52, 0x4e, 0x54, 0x59, 0x00, 0x03]); // "SVRNTY\0\3", read-only (migration)
 const MAGIC_V2 = new Uint8Array([0x53, 0x56, 0x52, 0x4e, 0x54, 0x59, 0x00, 0x02]); // legacy, refused
 const MAGIC_LEN = 8;
@@ -123,7 +125,7 @@ const BODY_LEN_SIZE = 4; // v4: uint32 BE length of the passphrase body, before 
  */
 export interface VaultHeader {
   format: 'svrnty-vault';
-  version: 3 | 4; // v4 = dual-envelope (recovery outside the passphrase layer); v3 read-only
+  version: 3 | 4 | 5; // v4 = dual-envelope (recovery outside the passphrase layer); v3 read-only; v5 = no keys in it (vault-v5.ts), only told apart here
   kdf: Argon2Params; // argon2id salt + params (needed to derive the key)
   iv: string; // base64 — AES-GCM IV (needed to decrypt)
 }
@@ -452,6 +454,8 @@ export async function packVault(contents: VaultContents, passphrase: string): Pr
  */
 export function readVaultHeader(data: ArrayBuffer): VaultHeader {
   const bytes = new Uint8Array(data);
+  // Nothing else of a v5 file is used before its lock is checked, and that takes the words. So its header isn't read here.
+  if (magicMatches(bytes, MAGIC_V5)) return { format: 'svrnty-vault', version: 5 } as VaultHeader;
 
   if (!magicMatches(bytes, MAGIC_V4) && !magicMatches(bytes, MAGIC_V3)) {
     refuseLegacyOrUnknown(bytes);

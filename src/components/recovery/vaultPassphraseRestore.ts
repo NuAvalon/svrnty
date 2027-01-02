@@ -20,6 +20,7 @@ import type { VaultContents } from '@/lib/sync/vault';
 import type { VaultContactsReport } from '@/lib/contacts/restore-report';
 import { reconstructCanonicalIdentityForRestore } from '@/lib/identity/fingerprint';
 import {
+  assertOlderFileFits,
   assertRestoreKeepsOwnerDomain,
   initSessionKey,
   isSessionUnlocked,
@@ -82,6 +83,7 @@ export async function restoreIdentityFromVaultReport(
     claimedFingerprint: contents.identity?.identity?.fingerprint || '',
   });
 
+  await assertOlderFileFits(derivedFp, contents.identity);
   // Never write this owner under a different passphrase than the rows already here: refuses before anything is derived or written.
   await assertRestoreKeepsOwnerDomain(derivedFp, vaultPassphrase, 'keeps-open-session');
 

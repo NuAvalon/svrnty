@@ -27,9 +27,9 @@ import { FILE_KEY_LEN } from '../crypto/file-key';
 import { isKeyVaultLike } from '../crypto/recovery-envelope';
 import type { KeyVault } from '../crypto/recovery';
 import { BACKUP_FILE_MAX_BYTES_PLACEHOLDER } from './cloud/size-limits';
-import { VaultCouldNotOpen } from './vault';
+import { MAGIC_V5, VaultCouldNotOpen } from './vault';
 
-export const MAGIC_V5 = new Uint8Array([0x53, 0x56, 0x52, 0x4e, 0x54, 0x59, 0x00, 0x05]); // "SVRNTY\0\5"
+export { MAGIC_V5 };
 export const FILE_PASSWORD_DOMAIN = 'svrnty:file-pw:v1';
 export const FILE_LOCK_DOMAIN = 'svrnty:file-lock:v1';
 const LEN = 4;

@@ -49,11 +49,17 @@ test('W2 the plaintext import and the password-sealed-file import never read the
   }
 });
 
-test('W3 importVaultContentsReport is the ONE place that applies a carried record, from the vault only, after the identity is stored', () => {
-  const body = fnBody('export async function importVaultContentsReport(');
+test('W3 bringListsBack is the ONE place that applies a carried record, for a vault with its password and for the words with a v5 file, after the identity is stored', () => {
+  const body = fnBody('export async function bringListsBack(');
   assert.equal([...body.matchAll(/restoreCarriedSuppression\(/g)].length, 1, 'called once');
   assert.match(body, /restoreCarriedSuppression\(fp, \(contents\.trustGraph as unknown as \{ suppression\?: unknown \} \| null\)\?\.suppression, contents\.sync\?\.lastModified\);/, 'from the vault body, with the vault\'s own timestamp');
-  assert.ok(body.indexOf('await storeIdentity(fp, contents.identity);') < body.indexOf('restoreCarriedSuppression('), 'after the binding check and the identity write');
+  const vault = fnBody('export async function importVaultContentsReport(');
+  const words = readFileSync(new URL('../../components/recovery/seedVaultRestore.ts', import.meta.url), 'utf8');
+  for (const [road, stored] of [[vault, 'await storeIdentity(fp, contents.identity);'], [words, 'await storeIdentity(fingerprint, identity,']]) {
+    assert.ok(road.indexOf(stored) > 0 && road.indexOf('await bringListsBack(') > road.indexOf(stored), 'after the binding check and the identity write');
+    assert.equal(road.split('await bringListsBack(').length, 2, 'called once');
+  }
+  assert.deepEqual(callersOf('bringListsBack'), ['src/components/recovery/seedVaultRestore.ts'], 'no other file calls it');
   assert.deepEqual(callersOf('restoreCarriedSuppression'), [], 'no other file calls it');
   const defs = [...store.matchAll(/restoreCarriedSuppression\(/g)].length;
   assert.equal(defs, 2, 'its definition and that one call, nothing else in the store');

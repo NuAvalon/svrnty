@@ -407,15 +407,15 @@ test('L24 an identity record here that cannot be read: the file alone does not d
   assert.deepEqual([r.links.state, r.mailboxRoot, await rootOf(me)], ['other-mailbox', 'refused', fresh]);
 });
 
-test('L25 the mark of a second secret says the same as the seed mark: the held root stays, whether the row or the file carries it', async () => {
+test('L25 the mark of a second secret, on the row or in the file: an older file doesn\'t come in at all, and the held root stays', async () => {
   for (const where of ['row', 'file']) {
     const { me, fresh, newer } = await onAnotherRoot();
     const d = await store.loadIdentity(me);
     assert.equal(d.seed_derived, undefined, 'control: the seed mark is gone');
     await store.storeIdentity(me, d, where === 'row' ? 'words+secret' : 'words');
     const file = where === 'row' ? newer : { ...newer, identity: { ...newer.identity, keys_from: 'words+secret' } } as VaultContents;
-    const r = await restoreIdentityFromVaultReport(file, PASS);
-    assert.deepEqual([r.links.state, r.mailboxRoot, await rootOf(me)], ['other-mailbox', 'refused', fresh], where);
+    await assert.rejects(restoreIdentityFromVaultReport(file, PASS), { code: 'older-file-for-this-identity' }, where);
+    assert.equal(await rootOf(me), fresh, where);
   }
 });
 

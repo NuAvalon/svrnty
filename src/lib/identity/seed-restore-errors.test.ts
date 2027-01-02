@@ -79,6 +79,8 @@ test('X4 every code maps to the approved sentence, and the generic one is only f
   const by = (code: string) => classifyRestoreFailure(new RestoreThrow(code as never, 'the thrower\'s own text'));
   assert.deepEqual(by('recovery-code-wrong'), { code: 'wrong-recovery-code', message: "That recovery code doesn't match this backup." });
   assert.equal(by('recovery-code-malformed').message, "That recovery code isn't in the right form. Check it and enter it again.");
+  assert.equal(by('recovery-words-wrong').message, "Those recovery words don't match this backup.");
+  assert.equal(by('recovery-words-malformed').message, "Those recovery words aren't in the right form. Check each word and enter them again.");
   assert.equal(by('vault-truncated').message, "This file ends too early to be a complete backup, so it can't be restored. If you have another copy, try that one.");
   assert.equal(by('vault-recovery-unreadable').message, "Part of this backup can't be read, so it can't be restored. If you have another copy, try that one.");
   assert.equal(by('vault-not-a-vault').message, RESTORE_MESSAGES.unrecognizedFormat);
