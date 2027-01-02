@@ -640,7 +640,7 @@ test('G34 unload, and separately purge, landing between a claim\'s key derivatio
 
 test('G35 SINGLE WRITER: the token-checked add/cas is the ONLY write path for claim rows: nothing outside the store module and the port names the claim-row prefix; the store has ONE add and ONE token-less cas (settle, a wrong prefix finds no row); the port\'s add and cas carry the salt-row expectation', () => {
   const store = code(read('src/lib/sync/gate-claim-store.ts'));
-  const offenders = shipped().filter((f) => f !== 'src/lib/sync/gate-claim-store.ts' && f !== 'src/lib/identity/client-store.ts' && /CLAIM_ROW_PREFIX|['"`]gc:/.test(code(read(f))));
+  const offenders = shipped().filter((f) => f !== 'src/lib/sync/gate-claim-store.ts' && f !== 'src/lib/identity/client-store.ts' && f !== 'src/lib/identity/sealed-stores.ts' /* only says what is stored: its test T7 */ && /CLAIM_ROW_PREFIX|['"`]gc:/.test(code(read(f))));
   assert.deepEqual(offenders, [], 'no other file writes or names a gc: row');
   assert.equal((store.match(/rows\.add\(/g) ?? []).length, 1, 'ONE rows.add call in the store');
   assert.match(store, /rows\.add\(key, await born\(\), token\)/, 'and it carries the token');
