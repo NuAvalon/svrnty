@@ -1,6 +1,7 @@
 // src/lib/relay/live-streams.test.ts
 // The open connection to a mailbox (live/route.ts, live-streams.ts): who may open one, what it may say, when, and how it ends.
-// Time is mocked: no test here waits.
+// Time is mocked: no test here waits. A test that sends a letter mocks the clock BEFORE it: on the real clock the relay's look at the open
+// connections, a moment after the deposit, would fall into a later test.
 //
 // Run: npx tsx --test src/lib/relay/live-streams.test.ts
 
@@ -105,8 +106,8 @@ test('a poll or claim proof opens nothing, a live proof polls nothing: v1 and v2
   assert.equal(liveCount().total, 0);
 });
 
-test('one refusal for everybody: no proof, another mailbox in the body, a used proof, a broken body, a full and an unknown mailbox', async () => {
-  await send(ID2B);
+test('one refusal for everybody: no proof, another mailbox in the body, a used proof, a broken body, a full and an unknown mailbox', async (t) => {
+  clock(t); await send(ID2B);
   const used = proof2(); assert.equal((await live.POST(req(ID2, used))).status, 200);
   const no = await snap(await live.POST(req(ID2, {})));
   for (const r of [
@@ -175,15 +176,16 @@ test('the wait is drawn for each connection', async (t) => {
 
 test('a refused deposit wakes nobody', async (t) => {
   process.env.RELAY_RATE_LIMIT_MAX = '1';
+  const tick = clock(t);
   await send(ID2B);
-  const l = await open(); const tick = clock(t);
+  const l = await open();
   assert.equal((await send(ID2)).status, 429);
   await tick(LIVE_AFTER_DEPOSIT_MS); await tick(WAIT[1]);
   assert.deepEqual(l.frames, [STAY]);
 });
 
 test('the sender gets the same answer with 0, 1 and 3 connections open, and at that moment nothing has been looked up', async (t) => {
-  const none = await send(ID2);
+  clock(t); const none = await send(ID2);
   for (const k of [1, 3]) {
     while (liveCount().total < k) await open();
     let asked = 0; const m = t.mock.method(globalThis.__relayLive!.byMailbox, 'get', function (this: Map<string, unknown>, id: string) { asked++; return Map.prototype.get.call(this, id); });
