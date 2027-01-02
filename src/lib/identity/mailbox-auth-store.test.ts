@@ -156,7 +156,7 @@ test('S5 who may touch the root: the mint helper has ONE non-test importer; the 
   // by real import statements (a static import, a dynamic import or a require), NOT by any mention of the name in a comment
   const importOf = (name: string) => new RegExp(`(?:from\\s*|import\\(\\s*|require\\(\\s*)['"][^'"]*${name}['"]`);
   assert.deepEqual(filesMatching(importOf('mailbox-auth-mint'), ['mailbox-auth-mint.ts']), ['src/lib/identity/browser-identity.ts'], 'the mint helper is imported by the genesis code only');
-  assert.deepEqual(filesMatching(importOf('mailbox-auth-seed'), ['mailbox-auth-seed.ts']), ['src/components/recovery/seedVaultRestore.ts', 'src/lib/identity/mailbox-auth-mint.ts', 'src/lib/invite/meeting.ts', 'src/lib/sync/mailbox-v2-transport.ts'], 'seed restore, mint, the v2 transport and the invite formats import the derivation; the invite formats derive an invite\'s one-time mailbox from that invite\'s own random root and never read the identity\'s');
+  assert.deepEqual(filesMatching(importOf('mailbox-auth-seed'), ['mailbox-auth-seed.ts']), ['src/components/recovery/seedVaultRestore.ts', 'src/lib/identity/mailbox-auth-mint.ts', 'src/lib/invite/meeting.ts', 'src/lib/sync/mailbox-v2-transport.ts', 'src/lib/sync/vault-v5-body.ts'], 'seed restore, mint, the v2 transport and the invite formats import the derivation; the invite formats derive an invite\'s one-time mailbox from that invite\'s own random root and never read the identity\'s');
   assert.deepEqual(filesMatching(/loadMailboxAuthRoot/), ['src/components/recovery/seedVaultRestore.ts', 'src/lib/identity/client-store.ts', 'src/lib/sync/mailbox-v2-transport.ts'], 'only restore checks an existing root outside the transport');
   assert.deepEqual(filesMatching(/storeMailboxAuthRoot/), ['src/components/recovery/seedVaultRestore.ts', 'src/lib/identity/browser-identity.ts', 'src/lib/identity/client-store.ts'], 'the store function is defined in client-store and called by genesis and seed recovery only');
 });
@@ -168,7 +168,10 @@ test('S6 only phrase recovery can rederive a root, never the unlock healer or a 
   }
   const vault = fnBody(store, 'export async function importVaultContentsReport(');
   assert.doesNotMatch(vault, /mailboxRootFromMasterSecret|mailbox-auth-seed|mailbox-auth-mint|storeMailboxAuthRoot/, 'the vault restore derives and mints nothing');
-  assert.match(vault, /links\.state === 'restored' \? await restoreCarriedMailboxRoot\(fp, carriedKeys\?\.mailbox_auth, madeAt\)/, 'the root only with the links');
+  assert.match(vault, /bringListsBack\(fp, contents, \{ mailboxRoot: contents\.keys\?\.mailbox_auth,/, 'the root it hands on is the file\'s own');
+  const lists = fnBody(store, 'export async function bringListsBack(');
+  assert.doesNotMatch(lists, /mailboxRootFromMasterSecret|mailbox-auth-seed|mailbox-auth-mint|storeMailboxAuthRoot/);
+  assert.match(lists, /links\.state === 'restored' \? await restoreCarriedMailboxRoot\(fp, given\.mailboxRoot, madeAt\)/, 'the root only with the links');
   assert.equal((store.match(/\brestoreCarriedMailboxRoot\(/g) ?? []).length, 2, 'its definition and that one call');
   assert.match(read('src/components/recovery/seedVaultRestore.ts'), /mailboxRootFromMasterSecret\(_ms, generation, vaultSecret\)/, 'the phrase restore');
   const bi = browserIdentity();

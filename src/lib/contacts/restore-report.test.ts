@@ -133,7 +133,8 @@ test('PIN: the restore loop hands addContact the vault contact itself, and impor
   assert.doesNotMatch(rep, /=> addContact\(fp, contact\)/, 'the restore never uses the general add (it would refuse a stamp the vault carries)');
   assert.doesNotMatch(rep, /addContact\(fp, \{/);
   assert.match(clientStore, /return \(await importVaultContentsReport\(contents, fingerprint\)\)\.fingerprint;/);
-  assert.match(rep, /setActiveFingerprint\(fp\);\s*return \{ fingerprint: fp, contacts: contactsReport, latches, links, linksInFile: linksInFile\(carriedKeys, links\.state\), mailboxRoot, gate, \.\.\.\(outbound \? \{ outbound \} : \{\}\), \.\.\.\(noWayBackByWords \? \{ noWayBackByWords: true as const \} : \{\}\) \};/, 'the return stays directly after setActiveFingerprint; the links, what the file said about them, the mailbox root and the Gate are always reported, the outbound-passes report only when there is one');
+  assert.match(rep, /const lists = await bringListsBack\(fp, contents, \{[^}]*\}\);\s*await setActiveFingerprint\(fp\);\s*return \{ fingerprint: fp, \.\.\.lists \};/, 'the lists, then active, then the report');
+  assert.match(rep, /return \{ contacts: contactsReport, latches, links, linksInFile: linksInFile\(carriedKeys, links\.state\), mailboxRoot, gate, \.\.\.\(outbound \? \{ outbound \} : \{\}\) \};/, 'the links, what the file said about them, the mailbox root and the Gate are always reported, the outbound-passes report only when the file had any');
   assert.match(rep, /const latches = await relatchBlocksForOwner\(fp\)\.then\(relatchReport, \(\) => RELATCH_ERROR\);/, 'the re-latch outcome is REPORTED (counts only), never dropped');
 });
 
@@ -151,7 +152,7 @@ test('PIN: the restore adapter and the frontend use the report variant, and the 
   assert.match(restore, /return \(await restoreIdentityFromVaultReport\(contents, vaultPassphrase\)\)\.fingerprint;/);
   assert.match(frontend, /restoreIdentityFromVaultReport\(contents, vaultPassphrase\)/);
   assert.match(frontend, /formatVaultRestoreReport\(restored\.contacts, restored\.linksInFile, restored\.links, restored\.gate, /, 'links and waiting people that did not come back are said in the same note');
-  assert.match(frontend, /RESTORE_MESSAGES\.wordsCantBringBack : null, skippedNote\]\.filter\(Boolean\)\.join\(' '\);\s*if \(restoreNote\) setPlaintextImportNote\(restoreNote\);/);
+  assert.match(frontend, /if \(skippedNote\) setPlaintextImportNote\(skippedNote\);/);
 });
 
 test('PIN: the module projects nothing (no spread of the contact) and still logs the skip for the console', () => {

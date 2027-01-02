@@ -19,6 +19,7 @@ import {
   storeIdentity,
   storeOwnDocument, type FirstDocument,
   renewInstall,
+  assertOlderFileFits,
   assertRestoreKeepsOwnerDomain,
   markDeliveryRestored,
   loadIdentity,
@@ -376,6 +377,7 @@ export class BrowserIdentity {
     const { identity } = importData;
     const fingerprint = identity.identity.fingerprint;
 
+    await assertOlderFileFits(fingerprint, identity);
     await assertRestoreKeepsOwnerDomain(fingerprint, '', 'keeps-open-session');
     await renewInstall(fingerprint);
     await storeIdentity(fingerprint, identity);

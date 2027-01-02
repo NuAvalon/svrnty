@@ -72,6 +72,10 @@ export type RestoreFailureCode =
   | 'no-recovery-vault'
   | 'db-upgrade-blocked'
   | 'import-needs-unlock'
+  | 'wrong-recovery-words'
+  | 'malformed-recovery-words'
+  | 'file-lock-refused'
+  | 'older-file-for-this-identity'
   | 'unknown';
 
 export interface RestoreFailure { code: RestoreFailureCode; message: string }
@@ -96,8 +100,6 @@ export const RESTORE_MESSAGES = Object.freeze({
   keyOnlyRestored: "Your identity key is saved on this device. This file doesn't hold your profile or contacts. To bring those back, restore a full backup file.",
   // The file restored, but its recovery-pieces record was left out: not a usable set, or not of the recovery secret whose envelope this device holds (copy ledger row 262). Never a suggestion to give new pieces: a new set from the same key does not cancel the old one.
   piecesRecordNotRestored: "Your identity was restored, but this backup's record of your recovery pieces couldn't be used on this device and wasn't restored. This device doesn't know who holds your pieces. If you have another copy of the backup, restoring it may bring that record back.",
-  // The keys need the words AND a second secret, and neither this phone nor the file has the envelope that holds it. Never advice about an older file.
-  wordsCantBringBack: "Restored with your password. This file doesn't hold the part your recovery words open, so your words can't bring this identity back from this file. This phone can't make a new backup either.",
   unsupportedFormat: "This backup uses a format this version of the app can't read.",
   unrecognizedFormat: "This app can't open this file. It isn't a backup it recognizes.",
   // The key file's checks (copy ledger row 393). Both refusals come before any write.
@@ -109,6 +111,7 @@ export const RESTORE_MESSAGES = Object.freeze({
   invalidMailboxIndex: "This backup file is damaged. Try an older copy.",
   wrongRecoveryCode: "That recovery code doesn't match this backup.",
   malformedRecoveryCode: "That recovery code isn't in the right form. Check it and enter it again.",
+  malformedRecoveryWords: "Those recovery words aren't in the right form. Check each word and enter them again.",
   fileTruncated: "This file ends too early to be a complete backup, so it can't be restored. If you have another copy, try that one.",
   backupPartUnreadable: "Part of this backup can't be read, so it can't be restored. If you have another copy, try that one.",
   olderIdentityFormat: "This backup uses an older identity format that this version of the app can't restore.",
@@ -116,6 +119,11 @@ export const RESTORE_MESSAGES = Object.freeze({
   // These two name the buttons of the passphrase path (the v3 one: the button already on screen; the no-recovery-vault one: the step that brings it back); seed-restore-errors.test.ts pins both labels so they change together.
   v3NoRecovery: "This backup was made before recovery codes existed, so it can't be restored with a recovery code. Use its passphrase with Restore identity instead.",
   noRecoveryVault: "Recovery codes weren't set up for this backup, so it can't be restored with a recovery code. Press I have my passphrase, then Restore identity.",
+  // A backup file without keys (vault-v5.ts). The first sentence is the first thing the screen says about such a file, not a failure.
+  opensWithWords: "This backup opens with your recovery words, not with a password. Type your 24 words to bring your identity back on this phone.",
+  wrongRecoveryWords: "Those recovery words don't match this backup.",
+  fileLockRefused: "This backup file was changed after it was made, or it isn't this identity's file. Your words are right. Nothing was restored.",
+  olderFileForThisIdentity: "This identity can't take in an older kind of backup file. Use a backup this app made for it; it opens with your recovery words.",
   unknown: "Something went wrong and the restore didn't finish.",
 });
 
@@ -152,6 +160,10 @@ export function classifyRestoreFailure(err: unknown, ctx: { v4Vault?: boolean } 
   if (codeOf(err) === 'key-file-does-not-match') return { code: 'key-file-does-not-match', message: RESTORE_MESSAGES.keyFileDoesNotMatch };
   if (codeOf(err) === 'key-file-device-row-does-not-match') return { code: 'key-file-device-row-does-not-match', message: RESTORE_MESSAGES.keyFileDeviceRowDoesNotMatch };
   const thrown = codeOf(err);
+  if (thrown === 'recovery-words-malformed') return { code: 'malformed-recovery-words', message: RESTORE_MESSAGES.malformedRecoveryWords };
+  if (thrown === 'recovery-words-wrong') return { code: 'wrong-recovery-words', message: RESTORE_MESSAGES.wrongRecoveryWords };
+  if (thrown === 'file-lock-refused') return { code: thrown, message: RESTORE_MESSAGES.fileLockRefused };
+  if (thrown === 'older-file-for-this-identity') return { code: thrown, message: RESTORE_MESSAGES.olderFileForThisIdentity };
   if (thrown === 'mailbox-generation-mismatch') return { code: thrown, message: RESTORE_MESSAGES.mailboxGenerationMismatch };
   if (thrown === 'seed-backup-identity-mismatch') return { code: thrown, message: RESTORE_MESSAGES.seedBackupIdentityMismatch };
   if (thrown === 'invalid-mailbox-index') return { code: thrown, message: RESTORE_MESSAGES.invalidMailboxIndex };

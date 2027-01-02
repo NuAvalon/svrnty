@@ -463,9 +463,10 @@ test('V4 the v2 transport has SEVEN shipped importers (the one source of the gat
   // CHANGED with the one source of the gate's times (live-gate.ts), the seventh: it asks the switch and checks the times it gives. No id, no key.
   assert.match(readFileSync(join(REPO, 'src/lib/sync/live-gate.ts'), 'utf8'), /^import \{ checkConfig, isMailboxV2Live, type V2GateConfig \} from '\.\/mailbox-v2-transport';$/m);
   const screen = readFileSync(join(REPO, 'src/components/SoverentityFrontend.tsx'), 'utf8');
-  assert.deepEqual(screen.split('\n').filter((l) => /mailbox-v2-transport/.test(l)).map((l) => l.trim()), ["const { isMailboxV2Live } = await import('@/lib/sync/mailbox-v2-transport');"], 'the main screen takes only the switch');
-  const loadsSwitch = screen.indexOf("await import('@/lib/sync/mailbox-v2-transport')"), restores = screen.indexOf('await restoreIdentityFromVaultReport(');
-  assert.ok(loadsSwitch > 0 && restores > loadsSwitch, 'it is loaded before the restore writes, so a failed load cannot make a stored restore look failed');
+  assert.deepEqual(screen.split('\n').filter((l) => /mailbox-v2-transport/.test(l)).map((l) => l.trim()), Array(2).fill("const { isMailboxV2Live } = await import('@/lib/sync/mailbox-v2-transport');"), 'the main screen takes only the switch: for a backup with its password, and for the words with a file');
+  const at = ['await restoreIdentityFromVaultReport(', 'await restoreIdentityFromSeedVault('].map((x) => screen.indexOf(x)).sort((a, b) => a - b);
+  const loads = [screen.indexOf("await import('@/lib/sync/mailbox-v2-transport')"), screen.lastIndexOf("await import('@/lib/sync/mailbox-v2-transport')")];
+  assert.ok(loads[0] > 0 && at[0] > loads[0] && loads[1] > at[0] && at[1] > loads[1], 'each is loaded before its restore writes, so a failed load cannot make a stored restore look failed');
   assert.match(readFileSync(join(REPO, 'src/lib/trust/giver-set-again.ts'), 'utf8'), /^import \{ deriveOwnMailboxV2 \} from '@\/lib\/sync\/mailbox-v2-transport';$/m);
   assert.deepEqual(importers, ['src/components/SoverentityFrontend.tsx', 'src/lib/sync/live-book-poll.ts', 'src/lib/sync/live-gate.ts', 'src/lib/sync/v2-send-plan.ts', 'src/lib/sync/v2-send-route.ts', 'src/lib/trust/giver-set-again.ts', 'src/lib/trust/joiner-accept-real.ts'], 'SEVEN importers (live-gate.ts for the gate\'s times, the main screen for the switch, the joiner\'s Accept since M1j, the giver\'s set since M3): the builder, behind the flag, the pure send planner (4d-1) and the route helper the send sites use (4d-2)');
 });

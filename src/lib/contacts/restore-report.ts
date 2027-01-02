@@ -99,6 +99,9 @@ function linkedHereLine(n: number): string | null {
   return `${n} people were already linked on this phone, so those links were kept and the backup's weren't used. If messages from any of them stop, link with them again.`;
 }
 
+/** After a restore from a v5 file: whoever ever held the key of its lock could have made it, with Verified marks of their choice. So the owner is told how many came from the file. */
+export const verifiedByFileLine = (n: number): string | null => (n > 0 ? `${n} of these contacts came back marked Verified by the file.` : null);
+
 /** What the owner reads after a restore, or null when everybody came back as they were. `linksInFile` = what the backup said about links, `links` = what became of them (client-store.ts).
  *  `gate` = the people who waited and the open invites; `mailboxGone` = answers go to the v2 mailbox, and the backup's is not here. */
 export function formatVaultRestoreReport(r: VaultContactsReport, linksInFile?: 'restored' | 'missing' | 'old-file' | 'words-only', links?: { state: string; conflicts: number },

@@ -24,6 +24,12 @@ export class KeysInNoFile extends Error {
   constructor() { super('The keys of this identity go into no file'); this.name = 'KeysInNoFile'; }
 }
 
+/** Refused before the first write: this identity comes back from its words and a v5 file (sync/vault-v5.ts), never from an older kind of file. */
+export class OlderFileForThisIdentity extends Error {
+  readonly code = 'older-file-for-this-identity' as const;
+  constructor() { super('An older kind of file for an identity whose keys go into no file'); this.name = 'OlderFileForThisIdentity'; }
+}
+
 /** Refused before any file is made: the envelope is here, but the key that locks the backup (file-key.ts) is missing or damaged. The recovery words make it again. */
 export class BackupWithoutFileKey extends Error {
   readonly code = 'backup-without-file-key' as const;

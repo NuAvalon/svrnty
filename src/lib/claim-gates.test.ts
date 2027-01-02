@@ -99,10 +99,10 @@ describe('claim-gates — honest until wired (flip WITH the wire, never ahead)',
     assert.equal(isLensDeliveryLive(), false);
   });
 
-  it('isTwoHalfKeysLive is FALSE until the return by the words alone is in, and only the two sign-ups and the refusal of "words, no file" read it', () => {
+  it('isTwoHalfKeysLive is FALSE until what its comment names is in, and only the two sign-ups and the refusal of "words, no file" read it', () => {
     assert.equal(isTwoHalfKeysLive(), false);
     const said = readFileSync('src/lib/claim-gates.ts', 'utf8').split('export function isTwoHalfKeysLive')[0].split('/**').pop()!.replace(/\s*\n \* /g, ' ');
-    assert.match(said, /not on before the return by the words alone is in, nor before BOTH halves of the backup file without keys are: making it .* and coming back from it\./);
+    assert.match(said, /Not on before these are: one list of everything an owner stores, a password change that seals all of it again, and the words opening a phone whose password is forgotten\./);
     const readers = readdirSync('src', { recursive: true }).map(String).filter((f) => /\.tsx?$/.test(f) && !/\.test\.tsx?$/.test(f) && readFileSync(`src/${f}`, 'utf8').includes('isTwoHalfKeysLive()')).sort();
     assert.deepEqual(readers, ['components/recovery/seedVaultRestore.ts', 'lib/claim-gates.ts', 'lib/identity/browser-identity.ts', 'lib/identity/core.ts']);
   });

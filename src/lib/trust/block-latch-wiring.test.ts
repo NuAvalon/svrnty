@@ -144,12 +144,14 @@ test('S5 the unlock repair runs after the mailbox step, only for verified owners
   assert.match(codeOnly(store.slice(b, store.indexOf('\n}\n', b))), /for \(const owner of _unlockVerifiedOwners\)/, 'only for owners this session verifies');
   // The removed list is append-only, so the re-latch must see the RESTORED BOOK (a removed contact who is back in it follows Block / Trust, not the list):
   // record applied, THEN the contacts restored, THEN the re-latch, THEN the function returns.
-  const [iRestore, iContacts, iRelatch, iActive, iReturn] = [
-    store.indexOf('await restoreCarriedSuppression(fp,'), store.indexOf('await restoreVaultContacts('),
-    store.indexOf('await relatchBlocksForOwner(fp)'), store.indexOf('await setActiveFingerprint(fp);\n  return { fingerprint: fp, contacts: contactsReport, latches, links, linksInFile: linksInFile(carriedKeys, links.state), mailboxRoot, gate, ...(outbound ? { outbound } : {}), ...(noWayBackByWords ? { noWayBackByWords: true as const } : {}) };'),
-    store.indexOf('return { fingerprint: fp, contacts: contactsReport, latches, links, linksInFile: linksInFile(carriedKeys, links.state), mailboxRoot, gate, ...(outbound ? { outbound } : {}), ...(noWayBackByWords ? { noWayBackByWords: true as const } : {}) };'),
-  ];
-  assert.ok(iRestore > 0 && iContacts > iRestore && iRelatch > iContacts && iActive > iRelatch && iReturn > iActive, 'order: carried record, restored contacts, re-latch, set active, return');
+  const iLists = store.indexOf('export async function bringListsBack('), iEnd = store.indexOf('\n}\n', iLists);
+  const [iRestore, iContacts, iRelatch] = ['await restoreCarriedSuppression(fp,', 'await restoreVaultContacts(', 'await relatchBlocksForOwner(fp)'].map((x) => store.indexOf(x, iLists));
+  const iActive = iEnd; // nothing in there makes the identity active; both callers do, after it
+  assert.ok(iRestore > iLists && iContacts > iRestore && iRelatch > iContacts && iEnd > iRelatch, 'order: carried record, restored contacts, re-latch, return');
+  assert.doesNotMatch(store.slice(iLists, iEnd), /setActiveFingerprint/);
+  assert.match(store, /const lists = await bringListsBack\([^;]*;\s*await setActiveFingerprint\(fp\);\s*return \{ fingerprint: fp, \.\.\.lists \};/, 'the password road');
+  const words = read('src/components/recovery/seedVaultRestore.ts');
+  assert.ok(words.indexOf('await bringListsBack(') > 0 && words.indexOf('await setActiveFingerprint(fingerprint)') > words.indexOf('await bringListsBack('), 'the words road');
   // Who waits at the Gate comes back after the book and the block list: both decide who does.
   const iGate = store.indexOf('await restoreCarriedGate(fp,');
   assert.ok(iGate > iRelatch && iGate < iActive, 'the Gate after the re-latch');

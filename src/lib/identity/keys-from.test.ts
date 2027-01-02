@@ -11,7 +11,7 @@ import * as store from './client-store';
 import { BrowserIdentity } from './browser-identity';
 import { SoverentityIdentity } from './core';
 import { madeFromWords, marksSecret, withKeysFrom, WORDS_AND_SECRET } from './keys-from';
-import { KeysInNoFile } from '../crypto/recovery-envelope';
+import { KeysInNoFile, OlderFileForThisIdentity } from '../crypto/recovery-envelope';
 import { createShards, generateMasterSecret } from '../crypto/recovery';
 import { mintFixtureOwner, type FixtureOwner } from './owner-keys-test-fixture';
 
@@ -31,19 +31,26 @@ const roads: Record<string, (o: FixtureOwner, extra: object) => Promise<unknown>
 
 for (const [road, bring] of Object.entries(roads)) {
   test(`T15 ${road}: the row that is here keeps its answer; on a clean device the file's counts`, async () => {
+    const raw = road === 'a raw identity object'; // the others are older kinds of file: for an identity with the mark they don't come in at all
     const marked = await mintFixtureOwner();
-    await store.storeIdentity(marked.fingerprint, marked.identity, WORDS_AND_SECRET);
-    await bring(marked, {});
+    await store.storeIdentity(marked.fingerprint, { ...marked.identity, n: 1 }, WORDS_AND_SECRET);
+    if (raw) await bring(marked, {});
+    else {
+      await assert.rejects(bring(marked, {}), OlderFileForThisIdentity);
+      assert.equal((await store.loadIdentity(marked.fingerprint)).n, 1, 'nothing written');
+    }
     assert.equal(await markOf(marked.fingerprint), WORDS_AND_SECRET, 'left out of the file: stays');
 
     const words = await mintFixtureOwner();
     await store.storeIdentity(words.fingerprint, words.identity, 'words');
-    await bring(words, MARK);
+    if (raw) await bring(words, MARK);
+    else await assert.rejects(bring(words, MARK), OlderFileForThisIdentity);
     assert.equal(marksSecret(await store.loadIdentity(words.fingerprint)), false, 'planted in the file: still none, on top or one level down');
 
     const clean = await mintFixtureOwner();
-    await bring(clean, MARK);
-    assert.equal(await markOf(clean.fingerprint), WORDS_AND_SECRET, 'nothing here: the file\'s counts');
+    if (raw) await bring(clean, MARK);
+    else await assert.rejects(bring(clean, MARK), OlderFileForThisIdentity);
+    assert.equal(await markOf(clean.fingerprint), raw ? WORDS_AND_SECRET : undefined, 'nothing here: the file\'s counts');
     const plain = await mintFixtureOwner();
     await bring(plain, {});
     assert.equal(marksSecret(await store.loadIdentity(plain.fingerprint)), false, 'nothing here, no mark in the file: none');
@@ -147,10 +154,12 @@ test('an identity made from its words never has recovery pieces: none goes into 
   const older = await mintFixtureOwner();
   assert.ok(await plant(older, {}), 'control: an older identity gets its pieces back');
   const byFile = await mintFixtureOwner();
-  assert.equal(await plant(byFile, MARK), null);
+  await assert.rejects(plant(byFile, MARK), OlderFileForThisIdentity);
+  assert.equal(await store.loadShards(byFile.fingerprint), null);
   const byRow = await mintFixtureOwner();
   await store.storeIdentity(byRow.fingerprint, byRow.identity, WORDS_AND_SECRET);
-  assert.equal(await plant(byRow, {}), null);
+  await assert.rejects(plant(byRow, {}), OlderFileForThisIdentity);
+  assert.equal(await store.loadShards(byRow.fingerprint), null);
 
   const words = await mintFixtureOwner();
   await store.storeIdentity(words.fingerprint, { ...words.identity, seed_derived: true }, 'words');

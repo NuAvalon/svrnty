@@ -49,7 +49,7 @@ import { createSealedKnowTableStore, type KnowTableStore } from '../trust/know-t
 import { KNOW_VIEWER_COUNT_FAMILY, createSealedKnowViewerStore, knowViewerCleanRow, knowViewerClearPass, knowViewerLeave, knowViewerPassStart, knowViewerRowKeys, knowViewerSendRows, type KnowViewerLeaveDeps, type KnowViewerSend, type KnowViewerStore } from '../trust/know-viewer-store';
 import { madeFromWords, marksSecret, withKeysFrom, type KeysFrom } from './keys-from';
 import { FILE_KEY_LEN } from '../crypto/file-key';
-import { BackupWithoutEnvelope, BackupWithoutFileKey, isKeyVaultLike, KeysInNoFile } from '../crypto/recovery-envelope';
+import { BackupWithoutEnvelope, BackupWithoutFileKey, isKeyVaultLike, KeysInNoFile, OlderFileForThisIdentity } from '../crypto/recovery-envelope';
 import type { KeyVault } from '../crypto/recovery';
 import type { KnowViewerRow } from '../trust/know-viewer-plan';
 import { KNOW_LAP_AAD, KNOW_LAP_FAMILY, KNOW_OWED_AAD, KNOW_OWED_FAMILY, knowInputOwner, lapBody, owedBody, parseLap, parseOwed, type KnowLap, type KnowOwed } from '../trust/know-owed';
@@ -1141,6 +1141,19 @@ export async function bumpIdentityCardVersion(fingerprint: string, nowMs: number
 async function rowHereFromWords(fingerprint: string): Promise<boolean> {
   return txGet<IdentityRecord>('identities', fingerprint)
     .then((row) => Boolean(row) && (!row?.data?.identity?.fingerprint || madeFromWords(row.data)), () => true);
+}
+
+/**
+ * For every road that takes in a file of an older kind (.svrnty v3 and v4, the plain formats), before its first write: an identity whose keys need the second secret comes back
+ * from its words and a v5 file only. A mark in the file says so, or the row here, or a file-key row: only such an identity has one, also when its own row has lost the mark.
+ * A read that fails throws: nobody can tell then, so the restore stops before its first write.
+ */
+export async function assertOlderFileFits(fingerprint: string, ...inFile: unknown[]): Promise<void> {
+  const marked = (x: unknown): boolean => x !== null && typeof x === 'object' && marksSecret(x);
+  if (inFile.some(marked)) throw new OlderFileForThisIdentity();
+  const data = (await txGet<IdentityRecord>('identities', fingerprint))?.data;
+  if (marked(data)) throw new OlderFileForThisIdentity();
+  if (await txGet('settings', fileKeySettingKey(fingerprint))) throw new OlderFileForThisIdentity();
 }
 
 export async function loadIdentity(fingerprint: string): Promise<any | null> {
@@ -3120,7 +3133,7 @@ export async function readVaultBook(owner: string): Promise<{ contacts: ContactR
 
 type IdentityCounts = NonNullable<VaultContactsReport['provenIdentities']>;
 const noIdentities: IdentityCounts = { restored: 0, held: 0, leftOut: 0, refused: 0, missing: 0 };
-async function restoreIdentities(owner: string, keys: VaultContents['keys']): Promise<IdentityCounts> {
+async function restoreIdentities(owner: string, keys: Partial<VaultContents['keys']> | undefined): Promise<IdentityCounts> {
   const member = keys?.proven_identities;
   if (member === undefined) return { ...noIdentities, missing: 1 };
   const list = member && member.v === 1 && Object.keys(member).length === 2 && keys.proven_identities_left_out === undefined
@@ -4627,9 +4640,9 @@ function parseCarriedMailboxAuth(x: unknown): MailboxAuthRootRecord | null {
 /**
  * THE LAST STEP of a restore: the mailbox auth root, create-if-absent, with the restore mark in the same commit. The caller runs it only after the links are back: a phone that can
  * collect mail but has no passes would have each letter refused and deleted at the relay. 'kept' = this device already holds this very root; 'refused' = it holds another one, or the
- * member is malformed: nothing is written and the held root stays.
+ * member is malformed: nothing is written and the held root stays. `links` 'missing': the words with a file that lost its links (seedVaultRestore), where nothing else would bring the root.
  */
-export async function restoreCarriedMailboxRoot(ownerFingerprint: string, carried: unknown, madeAt: string | null, nowSeconds: number = realNowSeconds()): Promise<'restored' | 'kept' | 'refused' | 'missing'> {
+export async function restoreCarriedMailboxRoot(ownerFingerprint: string, carried: unknown, madeAt: string | null, nowSeconds: number = realNowSeconds(), links: 'restored' | 'missing' = 'restored'): Promise<'restored' | 'kept' | 'refused' | 'missing'> {
   requireUnlockedBook();
   if (carried === undefined) return 'missing';
   const back = parseCarriedMailboxAuth(carried);
@@ -4649,7 +4662,7 @@ export async function restoreCarriedMailboxRoot(ownerFingerprint: string, carrie
         { store: 'mailbox_auth', key: ownerFingerprint, expected: null as unknown as StoredRow }, { store: 'settings', key: markKey, expected: markRow as StoredRow }, epochExpectOf(snap),
       ], [
         await sealedRootOp(ownerFingerprint, back, snap),
-        await sealedMarkOp(ownerFingerprint, { v: 1, restored_at: nowSeconds, made_at: madeAt, links: 'restored' }, true, snap),
+        await sealedMarkOp(ownerFingerprint, { v: 1, restored_at: nowSeconds, made_at: madeAt, links }, true, snap),
       ]);
       if (won) return 'restored';
     }
@@ -5815,6 +5828,17 @@ export async function storeFileKey(ownerFingerprint: string, fileKey: Uint8Array
   await txPut('settings', { key: fileKeySettingKey(ownerFingerprint), value: payload }, { snap });
 }
 
+/** Before a restore with the words writes anything: a file key that is here and opens has to be the one the words make. It is never written over by another. */
+export async function assertFileKeyBeforeRestore(ownerFingerprint: string, passphrase: string, fileKey: Uint8Array): Promise<void> {
+  const row = await txGet<SealedRow>('settings', fileKeySettingKey(ownerFingerprint));
+  const salt = (await txGet<{ value: string }>('settings', 'key_encryption_salt'))?.value;
+  if (!row?.value || !salt) return;
+  let held: string | null;
+  try { held = parseFileKey(await decryptContactRecord<unknown>(await deriveSessionKey(passphrase, fromBase64(salt)), FILE_KEY_RECORD_ID, ownerFingerprint, row.value)); }
+  catch { return; } // damaged: the words have just made the right one, and writing it is the repair
+  if (held !== null && held !== bytesToHex(fileKey)) throw new RestoreThrow('seed-backup-identity-mismatch', 'Another file key is held for this identity');
+}
+
 /**
  * W, or null when none is here. It THROWS when that can't be told, never read as "none": BackupWithoutFileKey for a row that is here and doesn't open with the
  * session open, and another error for a locked session or a failed read, which pass by themselves. The caller wipes it.
@@ -6203,6 +6227,7 @@ async function keyRowContentsUnderPassphrase(store: 'keys' | 'pq_keys', fingerpr
  * Owners minted before canonical ids have nothing to bind against: the key is saved as before and the file's pq_keys are not (a stated bound, as assertKeyRowBinds).
  */
 export async function checkKeyFileRestore(fingerprint: string, file: { privateKey?: unknown; passphrase?: unknown; pq_keys?: unknown }, passphrase: string): Promise<KeyFileRestorePlan> {
+  await assertOlderFileFits(fingerprint, file);
   if (typeof file?.privateKey !== 'string' || file.privateKey.length === 0) throw new RestoreFormatUnrecognized();
   const filePq = file.pq_keys;
   if (filePq !== undefined && (filePq === null || typeof filePq !== 'object')) throw new RestoreFormatUnrecognized();
@@ -6940,7 +6965,7 @@ export async function loadVault(fingerprint: string): Promise<any | null> {
  * that can't be told: a failed read, or a locked session. One bad read taken as "none" would let a file put a dead envelope over a good one.
  * Reads only. Whether what is sealed inside is right only the words can say.
  */
-async function readEnvelopeHere(fingerprint: string): Promise<KeyVault | null> {
+export async function readEnvelopeHere(fingerprint: string): Promise<KeyVault | null> {
   const record = await txGet<{ vault?: unknown; enc_version?: unknown }>('vaults', fingerprint);
   const key = _sessionKey;
   if (!key) throw new Error('Session locked — call initSessionKey() first');
@@ -9265,8 +9290,6 @@ export type PlaintextImportReport = {
   hiddenAgainHere: number;
   /** The file's recovery-pieces record was not a usable set, so it was left out and the rest was restored, AND this device holds no record of its own after the import. The screen says so; this device does not know who holds the pieces. */
   shardsDropped?: true;
-  /** The keys need the second secret, and neither this device nor the file has the envelope that holds it: the recovery words can't bring this identity back. The screen says so. */
-  noWayBackByWords?: true;
 };
 
 /** Owner-facing tally. Unbindable rows never persist; they are counted, not hidden. */
@@ -9470,6 +9493,7 @@ export async function importAll(backup: SovereignBackup): Promise<PlaintextImpor
     throw new PlaintextImportNeedsSession();
   }
   const fingerprint = await assertPlaintextBackupIdentityBinds(backup);
+  await assertOlderFileFits(fingerprint, backup.identity);
   // The pieces record is stored as the file has it, so it is judged here with the other reads, before anything is written. One that is not a usable set is NOT stored, and the rest of the
   // backup still restores: the identity and keys matter more than a record of who holds the pieces. It is never silent when the device is left with no record: the report says so and the screen tells the person.
   const shardsUsable = !backup.shards || (!madeFromWords(backup.identity) && !(await rowHereFromWords(fingerprint)) && backup.vault?.shamir?.threshold !== 0 && backupShardsProblem(backup.shards, fingerprint) === null);
@@ -9525,8 +9549,7 @@ export async function importAll(backup: SovereignBackup): Promise<PlaintextImpor
   if (backup.shards && !shardsComeIn) {
     try { shardsDropped = (await loadShards(fingerprint)) === null; } catch { shardsDropped = true; }
   }
-  return { fingerprint, kept, skipped, alreadyPresent, blockTightened, blockTightenedHere, hiddenAgainHere, ...(shardsDropped ? { shardsDropped: true as const } : {}),
-    ...(!envelopeHere && !isKeyVaultLike(backup.vault) && marksSecret(await loadIdentity(fingerprint).catch(() => backup.identity)) ? { noWayBackByWords: true as const } : {}) };
+  return { fingerprint, kept, skipped, alreadyPresent, blockTightened, blockTightenedHere, hiddenAgainHere, ...(shardsDropped ? { shardsDropped: true as const } : {}) };
 }
 
 export type DeviceUnlock = 'already-open' | 'file-password' | 'new-password';
@@ -9545,6 +9568,7 @@ export async function importAllWithPassword(
   opts: { filePassword?: string; devicePassword?: string } = {},
 ): Promise<PlaintextImportReport & { deviceUnlock: DeviceUnlock }> {
   const fingerprint = await assertPlaintextBackupIdentityBinds(backup);
+  await assertOlderFileFits(fingerprint, backup.identity); // before the session key is set up
   const filePassword = opts.filePassword ?? '';
   const devicePassword = opts.devicePassword ?? '';
   let use: string | null = null;
@@ -9619,7 +9643,7 @@ export async function importVaultContents(
 export async function importVaultContentsReport(
   contents: VaultContents,
   fingerprint: string,
-): Promise<{ fingerprint: string; contacts: VaultContactsReport; latches: RelatchReport; links: LinksRestoreReport; linksInFile: RestoreMark['links']; mailboxRoot: 'restored' | 'kept' | 'refused' | 'missing'; gate: GateRestoreReport; outbound?: OutboundRestoreReport; noWayBackByWords?: true }> {
+): Promise<{ fingerprint: string } & ListsReport> {
   const fp = (fingerprint || contents.identity?.identity?.fingerprint || '').trim();
   if (!fp) throw new Error('Invalid vault: no fingerprint');
 
@@ -9636,6 +9660,7 @@ export async function importVaultContentsReport(
     );
   }
 
+  await assertOlderFileFits(fp, contents.identity);
   // The session check that renewInstall made first stays first (the same error), so a locked phone still writes nothing; the install marker
   // itself is renewed after the identity, so a restore whose first owner write fails leaves nothing of the owner's here.
   if (!_sessionKey) throw new Error('Session locked');
@@ -9646,6 +9671,27 @@ export async function importVaultContentsReport(
   const envelopeHere = await readEnvelopeHere(fp);
   await storeIdentity(fp, contents.identity);
   await renewInstall(fp);
+  const lists = await bringListsBack(fp, contents, { mailboxRoot: contents.keys?.mailbox_auth, seedDerived, envelopeHere: envelopeHere !== null });
+  await setActiveFingerprint(fp);
+  return { fingerprint: fp, ...lists };
+}
+
+/** The backup's own date, null when it has none that can be read. */
+export const madeAtOf = (sync: { lastModified?: unknown } | null | undefined): string | null =>
+  (typeof sync?.lastModified === 'string' && Number.isFinite(Date.parse(sync.lastModified)) ? sync.lastModified : null);
+
+/** What came back with the lists of a file. */
+export interface ListsReport { contacts: VaultContactsReport; latches: RelatchReport; links: LinksRestoreReport; linksInFile: RestoreMark['links']; mailboxRoot: 'restored' | 'kept' | 'refused' | 'missing'; gate: GateRestoreReport; outbound?: OutboundRestoreReport }
+
+/**
+ * The lists of an opened file, in the ONE order that is safe: the block list before any path that can deposit something, the mailbox root last. Both roads use it: the password road (v3, v4)
+ * and the words with a v5 file, which has no key, no envelope and no root in it, so those steps are skipped there and the root the words made is `given`.
+ * `given` is found by the caller before its first write; nothing here reads the identity again to decide it. The caller makes the identity active, after this.
+ */
+export async function bringListsBack(
+  fp: string, contents: Pick<VaultContents, 'trustGraph' | 'sync'> & { keys?: Partial<VaultContents['keys']>; recovery?: VaultContents['recovery'] },
+  given: { mailboxRoot: unknown; seedDerived: boolean; envelopeHere: boolean },
+): Promise<ListsReport> {
   // A restore: keep what the passphrase-authenticated vault carries (any of the three), else the choice is unknown here. Never overwrites a
   // record this device already holds.
   const carried = (contents.trustGraph as unknown as { delivery_receipts_default?: unknown } | null)?.delivery_receipts_default;
@@ -9669,7 +9715,7 @@ export async function importVaultContentsReport(
   }
   // v4 dual-envelope recovery KeyVault (Shamir metadata) — the same store genesis and
   // the recovery-code path write via storeVault. Absent on v3 → skipped.
-  if (contents.recovery && !envelopeHere) {
+  if (contents.recovery && !given.envelopeHere) {
     await storeVault(fp, contents.recovery);
   }
 
@@ -9689,11 +9735,11 @@ export async function importVaultContentsReport(
   // below will latch (a block means vanish), REPORTED either way; a throw (locked, or an unreadable record that is never written over) leaves the field out and must not fail the restore.
   const carriedKeys = contents.keys;
   const carriedOutbound = carriedKeys?.gate_outbound;
-  const madeAt = typeof contents.sync?.lastModified === 'string' && Number.isFinite(Date.parse(contents.sync.lastModified)) ? contents.sync.lastModified : null;
+  const madeAt = madeAtOf(contents.sync);
   const carriesLinks = carriedKeys?.links !== undefined || carriedKeys?.links_left_out !== undefined; // a file that knows about links never restores a pass alone
   const latched = carriedOutbound === undefined && !carriesLinks ? new Set<string>() : await latchedPeersForRestore(fp, (contents.trustGraph as unknown as { suppression?: unknown } | null)?.suppression).catch(() => null);
   // With the links in the backup, each person's set goes back whole, outbound pass included. A backup from before that has the outbound passes alone and restores as it always did.
-  const links: LinksRestoreReport = await restoreCarriedLinks(fp, carriedKeys?.links, carriedOutbound, latched, { root: carriedKeys?.mailbox_auth, madeAt, seedDerived }).catch(() => ({ state: 'refused' as const, ...NO_LINKS_CHANGE }));
+  const links: LinksRestoreReport = await restoreCarriedLinks(fp, carriedKeys?.links, carriedOutbound, latched, { root: given.mailboxRoot, madeAt, seedDerived: given.seedDerived }).catch(() => ({ state: 'refused' as const, ...NO_LINKS_CHANGE }));
   const outbound = carriesLinks ? undefined : await restoreCarriedOutboundPasses(fp, carriedOutbound, contactsReport.restored, latched).catch(() => undefined);
   await restoreCarriedDeviceMailbox(fp, carriedKeys?.device_mailbox).catch(() => undefined); // best-effort: without it the next unlock makes one, as before
 
@@ -9707,12 +9753,10 @@ export async function importVaultContentsReport(
     .catch(() => ({ state: 'refused' as const, ...NO_GATE_CHANGE }));
   // THE ROOT LAST, and only when the links are back (restoreCarriedMailboxRoot says why). A failure leaves no root, which is reported.
   const mailboxRoot = links.state === 'other-mailbox' ? 'refused' : links.rootReplaced ? 'restored'
-    : links.state === 'restored' ? await restoreCarriedMailboxRoot(fp, carriedKeys?.mailbox_auth, madeAt).catch(() => 'refused' as const) : 'missing';
+    : links.state === 'restored' ? await restoreCarriedMailboxRoot(fp, given.mailboxRoot, madeAt).catch(() => 'refused' as const) : 'missing';
   // The root's own commit wrote the mark; every other way to end here says it now (markFileRestore). Links kept out for another mailbox leave the mark as it was.
   if (mailboxRoot !== 'restored' && links.state !== 'other-mailbox') await markFileRestore(fp, linksInFile(carriedKeys, links.state), madeAt, links.restored > 0).catch(() => undefined);
-  const noWayBackByWords = !envelopeHere && !isKeyVaultLike(contents.recovery) && marksSecret(await loadIdentity(fp).catch(() => contents.identity)); // the rest is written: a failed read must not fail the restore
-  await setActiveFingerprint(fp);
-  return { fingerprint: fp, contacts: contactsReport, latches, links, linksInFile: linksInFile(carriedKeys, links.state), mailboxRoot, gate, ...(outbound ? { outbound } : {}), ...(noWayBackByWords ? { noWayBackByWords: true as const } : {}) };
+  return { contacts: contactsReport, latches, links, linksInFile: linksInFile(carriedKeys, links.state), mailboxRoot, gate, ...(outbound ? { outbound } : {}) };
 }
 
 // ── Check if identity exists (for UI flow) ──────────────────────

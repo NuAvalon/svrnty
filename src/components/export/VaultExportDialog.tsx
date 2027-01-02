@@ -21,7 +21,8 @@ import { Download, Eye, EyeOff, RefreshCw, ShieldCheck } from 'lucide-react';
 import { solarEmber as E } from '@/components/recovery/solar-ember';
 import { ExportAuthGate } from './ExportAuthGate';
 import { vaultExportFailureMessage } from './vault-export-copy';
-import { KEYLESS_EXPORT } from './vault-export-copy';
+import { FILE_KEY_REPAIR, KEYLESS_EXPORT, VAULT_EXPORT_NO_FILE_KEY } from './vault-export-copy';
+import { FileKeyRepair } from './FileKeyRepair';
 import { marksSecret } from '@/lib/identity/keys-from';
 import { VAULT_EXPORT_SLOW, VAULT_EXPORT_SLOW_AFTER_MS } from './vault-export-copy';
 import { startSlowNotice } from './slow-notice';
@@ -101,6 +102,7 @@ export function VaultExportDialog({
   const round = useRef(0); // one for each time the dialog was closed
   const [keyless, setKeyless] = useState(false); // the file of this identity holds no key: other lines are true for it
 
+  const [repaired, setRepaired] = useState(false); // the key that locks the backups was missing here, and the words have just made it again
   const match = password === confirm;
   const strongEnough = password.length >= MIN_PASSPHRASE_LENGTH;
 
@@ -118,6 +120,7 @@ export function VaultExportDialog({
     setLinksLeftOut(false);
     setGateLeftOut(false);
     setKeyless(false);
+    setRepaired(false);
     setSuppressionLeftOut(false);
     setRefusedBlocks(0);
   };
@@ -192,6 +195,7 @@ export function VaultExportDialog({
     if (!fingerprint || !strongEnough || !match) return;
     setLoading(true);
     setError(null);
+    setRepaired(false);
     const stopSlow = startSlowNotice(setSlow, VAULT_EXPORT_SLOW_AFTER_MS);
     let lockParts: Awaited<ReturnType<typeof import('@/lib/identity/client-store').readFileLockParts>> = null;
     try {
@@ -330,6 +334,10 @@ export function VaultExportDialog({
             <AlertDescription>{error}</AlertDescription>
           </Alert>
         )}
+        {error === VAULT_EXPORT_NO_FILE_KEY && fingerprint && (
+          <FileKeyRepair fingerprint={fingerprint} onRepaired={() => { setError(null); setRepaired(true); }} />
+        )}
+        {repaired && <p role="status" className="text-sm" data-testid="file-key-repaired">{FILE_KEY_REPAIR.done}</p>}
 
         {step === 'passphrase' && (
           <div className="space-y-4 py-2">

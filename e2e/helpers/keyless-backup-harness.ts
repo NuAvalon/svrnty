@@ -3,12 +3,16 @@
 // switch for that is off in the app, so no screen can make one; everything after the sign-up is the app's own. And it opens the file the screen made, with the
 // file key that lies on this device.
 import { BrowserIdentity } from '@/lib/identity/browser-identity';
-import { getMyDeviceMailbox, initSessionKey, loadFileKey, loadKey, loadMailboxAuthRoot, loadPQKeys } from '@/lib/identity/client-store';
+import { addContact, clearAll, getMyDeviceMailbox, initSessionKey, loadFileKey, loadIdentity, loadKey, loadMailboxAuthRoot, loadPQKeys } from '@/lib/identity/client-store';
 import { openV5 } from '@/lib/sync/vault-v5';
 
 declare global {
   interface Window { __keyless: {
     signUp(name: string, unlockPassphrase: string): Promise<string>;
+    /** The same with one contact in the book, and the recovery words. */
+    signUpWithFriend(name: string, friend: string, unlockPassphrase: string): Promise<{ fp: string; words: string }>;
+    /** The secrets this device holds, as one line to compare two devices by. */
+    held(fingerprint: string, unlockPassphrase: string): Promise<string>;
     /** Which of this device's secret keys lie in the opened file, and how many were looked for. The last list is the same search over the keys themselves. */
     secretsIn(file: number[], fingerprint: string, unlockPassphrase: string): Promise<{ found: string[]; control: string[] }>;
     open(file: number[], fingerprint: string, unlockPassphrase: string): Promise<Record<string, unknown>>;
@@ -32,6 +36,21 @@ window.__keyless = {
   },
   async signUp(name, unlockPassphrase) {
     return (await new BrowserIdentity().generateIdentity({ name, email: 'keyless@example.org' }, { twoHalfKeys: true, unlockPassphrase })).fingerprint;
+  },
+  async signUpWithFriend(name, friend, unlockPassphrase) {
+    const f = await new BrowserIdentity().generateIdentity({ name: friend, email: 'friend@example.org' }, { unlockPassphrase });
+    const d = await loadIdentity(f.fingerprint);
+    await clearAll('I understand this deletes all keys');
+    const me = await new BrowserIdentity().generateIdentity({ name, email: 'keyless@example.org' }, { twoHalfKeys: true, unlockPassphrase });
+    await addContact(me.fingerprint, {
+      fingerprint: f.fingerprint, name: friend, public_key: d.identity.public_key, pq_kem_public_key: d.post_quantum.kem_public_key, pq_sig_public_key: d.post_quantum.sig_public_key, trust_level: 'unverified',
+    } as unknown as Parameters<typeof addContact>[1]);
+    return { fp: me.fingerprint, words: me.seedPhrase };
+  },
+  async held(fp, pw) {
+    await initSessionKey(pw);
+    const root = await loadMailboxAuthRoot(fp);
+    return [hex((await loadFileKey(fp))!), root && hex(root.root), (await getMyDeviceMailbox(fp))?.fp, (await loadPQKeys(fp)).signing.secretKey].join('|');
   },
   async open(file, fingerprint, unlockPassphrase) {
     await initSessionKey(unlockPassphrase);

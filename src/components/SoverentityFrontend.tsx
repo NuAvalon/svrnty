@@ -15,12 +15,12 @@ import type { SovereignBackup } from '@/lib/identity/client-store';
 import { offersPqMigration } from '@/lib/identity/pq-migrate-gate';
 import { isKeyRecordNotYetCheckable, keyRefusalLine } from '@/lib/identity/key-epoch-copy';
 import { RestoreThrow } from '@/lib/crypto/coded-error';
-import { DEVICE_PASSWORD_MIN, assertRestoreKeepsOwnerDomain, checkKeyFileRestore, purgeGateClaims, loadKey, storeKey, storePQKeys, loadPQKeys, loadIdentity, initSessionKey, isSessionUnlocked, storeIdentity, renewInstall, markDeliveryRestored, getAllContacts, formatPlaintextImportReport, importPlaintextContacts, openSessionStamp } from '@/lib/identity/client-store';
+import { DEVICE_PASSWORD_MIN, assertOlderFileFits, assertRestoreKeepsOwnerDomain, checkKeyFileRestore, purgeGateClaims, loadKey, storeKey, storePQKeys, loadPQKeys, loadIdentity, initSessionKey, isSessionUnlocked, storeIdentity, renewInstall, markDeliveryRestored, getAllContacts, formatPlaintextImportReport, importPlaintextContacts, openSessionStamp } from '@/lib/identity/client-store';
 import { isRestoreDomainRefusal, restoreDomainRefusalMessage } from '@/lib/identity/restore-domain';
 import { ContactInputError, contactFailureMessage } from './contact-management-copy';
 import { frontendFailureMessage, commitFailureMessage, SIGNUP_CHANGED } from './soverentity-frontend-copy';
 import { isRestoreDurableRefusal, RESTORE_DURABLE_MESSAGE } from '@/lib/identity/restore-durable';
-import { formatVaultRestoreReport } from '@/lib/contacts/restore-report';
+import { formatVaultRestoreReport, verifiedByFileLine } from '@/lib/contacts/restore-report';
 import { sendContactUpdate } from '@/lib/sync/send-contact-update';
 import { sendGate } from '@/lib/sync/live-gate';
 import { saveOwnerEmail } from '@/lib/identity/save-owner-email';
@@ -690,7 +690,7 @@ export function SoverentityFrontend({
       const { readVaultHeader } = await import('@/lib/sync/vault');
       const header = readVaultHeader(arrayBuffer);
       setVaultHeader(header);
-      setRestorePath('passphrase');
+      setRestorePath(header.version === 5 ? 'seed' : 'passphrase'); // a file without keys opens with the words only
       setSoulSeedPhrase('');
       setSeedNewPassphrase('');
       setVaultPassphrase('');
@@ -708,7 +708,7 @@ export function SoverentityFrontend({
   const handleSeedVaultRestore = async () => {
     if (!vaultFile || vaultHeader?.format !== 'svrnty-vault') return;
     // v3-guard: never offer / run seed-only on pre-v4 (UI + crypto belt).
-    if (vaultHeader.version !== 4) {
+    if (vaultHeader.version !== 4 && vaultHeader.version !== 5) {
       setRestoreError(
         'This backup was created before passphrase-free recovery. It can be restored only with your passphrase.',
       );
@@ -719,7 +719,7 @@ export function SoverentityFrontend({
       setRestoreLoading(true);
       setRestoreError(null);
       if (!soulSeedPhrase.trim()) {
-        setRestoreError('Enter your recovery code.');
+        setRestoreError(vaultHeader.version === 5 ? 'Enter your recovery words.' : 'Enter your recovery code.');
         return;
       }
       // 3a-pure (Blocker-C): recovered keys must be encrypted at rest — require a device passphrase
@@ -730,18 +730,28 @@ export function SoverentityFrontend({
       }
       const arrayBuffer = await vaultFile.arrayBuffer();
       const { restoreIdentityFromSeedVault } = await import('@/components/recovery/seedVaultRestore');
+      const { isMailboxV2Live } = await import('@/lib/sync/mailbox-v2-transport');
       // Copy seat: replace this explicit current behavior when the loss question ships.
       const result = await restoreIdentityFromSeedVault(arrayBuffer, soulSeedPhrase, seedNewPassphrase, 'lost_locked');
+      setSoulSeedPhrase('');
+      setSeedNewPassphrase('');
+      setVaultPassphrase('');
+      setRestorePath('passphrase');
+      if (result.lists) {
+        // A v5 file brought everybody back: the same report as after a restore with a password, not the page that says the contacts aren't here.
+        const l = result.lists;
+        const note = [verifiedByFileLine(l.verifiedByFile), formatVaultRestoreReport(l.contacts, l.linksInFile, l.links, l.gate, isMailboxV2Live() && l.mailboxRoot !== 'restored' && l.mailboxRoot !== 'kept')].filter(Boolean).join(' ');
+        if (note) setPlaintextImportNote(note);
+        setIdentity(result.identity);
+        onIdentityUpdate?.(result.identity);
+        return;
+      }
       // Keys are persisted; hold identity out of the main surface until the
       // contacts-honesty interstitial is acknowledged (queue: UNMISSABLE, no CTA).
       setSeedRestoreInterstitial({
         identity: result.identity,
         fingerprint: result.fingerprint,
       });
-      setSoulSeedPhrase('');
-      setSeedNewPassphrase('');
-      setVaultPassphrase('');
-      setRestorePath('passphrase');
     } catch (err) {
       if (isRestoreDomainRefusal(err)) {
         setRestoreError(restoreDomainRefusalMessage(err));
@@ -792,7 +802,6 @@ export function SoverentityFrontend({
     if (report.kept + report.skipped > 0) parts.push(formatPlaintextImportReport(report));
     parts.push(...contactsReportLines(report));
     if (report.shardsDropped) parts.push(RESTORE_MESSAGES.piecesRecordNotRestored);
-    if (report.noWayBackByWords) parts.push(RESTORE_MESSAGES.wordsCantBringBack);
     if (report.deviceUnlock === 'file-password') parts.push(RESTORE_MESSAGES.deviceUsesFilePassword);
     if (opts.legacyOpened) parts.push(LEGACY_PASSWORD_METHOD_NOTICE);
     if (parts.length > 0) setPlaintextImportNote(parts.join(' '));
@@ -912,6 +921,7 @@ export function SoverentityFrontend({
           // SecureExportDialog format — contacts only, no identity.
           // Same Known-only plaintext gate as importAll; unbindable rows skip and are reported.
           const fp = data.owner_fingerprint;
+          await assertOlderFileFits(fp);
           const contactsReport = await importPlaintextContacts(fp, data.contacts);
           if (contactsReport.kept + contactsReport.skipped > 0) {
             setPlaintextImportNote(formatPlaintextImportReport(contactsReport));
@@ -965,6 +975,7 @@ export function SoverentityFrontend({
           const wrappedIdentity = data.identity ? { identity: data } : { identity: { fingerprint: fp, ...data } };
           // Saving an identity record needs this device's session: on a locked device nothing is written, and the person is told to unlock first.
           if (!isSessionUnlocked()) throw new RestoreThrow('import-needs-unlock', 'keyless identity import while locked');
+          await assertOlderFileFits(fp, data, wrappedIdentity);
           await assertRestoreKeepsOwnerDomain(fp, '', 'keeps-open-session');
           await renewInstall(fp);
           await storeIdentity(fp, wrappedIdentity);
@@ -1001,8 +1012,7 @@ export function SoverentityFrontend({
         const restored = await restoreIdentityFromVaultReport(contents, vaultPassphrase);
         // A contact the store refused is skipped, not fatal; the owner is told how many and which (same note as the plain-backup import).
         const skippedNote = formatVaultRestoreReport(restored.contacts, restored.linksInFile, restored.links, restored.gate, isMailboxV2Live() && restored.mailboxRoot !== 'restored' && restored.mailboxRoot !== 'kept');
-        const restoreNote = [restored.noWayBackByWords ? RESTORE_MESSAGES.wordsCantBringBack : null, skippedNote].filter(Boolean).join(' ');
-        if (restoreNote) setPlaintextImportNote(restoreNote);
+        if (skippedNote) setPlaintextImportNote(skippedNote);
 
         // An older-format file: leave the owner's reminder to make a new backup (a sealed marker; restored-from-old-backup.ts has the rules, including "only when the restore stored a
         // recovery vault"). The restore above has stored that vault and opened the session key, so the write can seal. It is written BEFORE the identity is set, because setting the identity mounts the Identity tab, whose notice reads the marker once on mount;
@@ -1369,6 +1379,7 @@ export function SoverentityFrontend({
     const isBinaryVault = vaultHeader.format === 'svrnty-vault';
     const isV4Vault = isBinaryVault && vaultHeader.version === 4;
     const isV3Vault = isBinaryVault && vaultHeader.version === 3;
+    const wordsOnly = isBinaryVault && vaultHeader.version === 5;
     const seedPathActive = isBinaryVault && restorePath === 'seed';
 
     return (
@@ -1398,11 +1409,11 @@ export function SoverentityFrontend({
               </svg>
             </div>
             <h2 style={s.heroTitle}>
-              {seedPathActive ? 'Recover with your recovery code' : 'Unlock your exported copy'}
+              {wordsOnly ? 'Recover with your recovery words' : seedPathActive ? 'Recover with your recovery code' : 'Unlock your exported copy'}
             </h2>
             {seedPathActive ? (
               <p style={s.heroSub}>
-                Enter your recovery code to unlock this backup — it works without your passphrase.
+                {wordsOnly ? RESTORE_MESSAGES.opensWithWords : 'Enter your recovery code to unlock this backup — it works without your passphrase.'}
               </p>
             ) : (
               <p style={s.heroSub}>
@@ -1436,7 +1447,7 @@ export function SoverentityFrontend({
                     Alternatives — never both. Password alone opens a v4 backup fully.
                   </p>
                 </div>
-              ) : (
+              ) : wordsOnly ? null : (
                 <p style={s.safeWordHint}>
                   {seedPathActive
                     ? 'Your recovery code unlocks the recovery data inside this backup file — but only together with the file itself. The code alone can\'t rebuild you from nothing.'
@@ -1598,11 +1609,11 @@ export function SoverentityFrontend({
             (vaultHeader?.format === 'json-backup' && vaultHeader?._jsonData?.vault)) && (
             <div style={s.field}>
               <label style={{ ...s.label, color: SE.accent }}>
-                {seedPathActive ? 'Recovery code' : 'RECOVERY PHRASE'}
+                {wordsOnly ? 'Your recovery words' : seedPathActive ? 'Recovery code' : 'RECOVERY PHRASE'}
               </label>
               <textarea
                 placeholder={
-                  seedPathActive
+                  wordsOnly ? '24 words, separated by spaces' : seedPathActive
                     ? 'Enter your recovery code — 8 groups of 8 characters (64 characters total) that you saved when you created your identity.'
                     : 'Paste the recovery phrase shown at forge (hex groups)'
                 }
@@ -1612,7 +1623,7 @@ export function SoverentityFrontend({
                 style={{ ...s.input, fontFamily: SE.fontMono, fontSize: 12, resize: 'vertical' as const }}
                 autoFocus={seedPathActive}
               />
-              <p style={s.hint}>
+              <p style={s.hint} hidden={wordsOnly}>
                 {seedPathActive
                   ? 'Wrong code fails closed — no lockout; try again.'
                   : 'Second factor when the backup includes a KeyVault. Required to open sealed recovery material.'}
@@ -1702,7 +1713,7 @@ export function SoverentityFrontend({
                   <span style={s.btnInner}>Recover my identity</span>
                 )}
               </button>
-              <button
+              {!wordsOnly && <button
                 type="button"
                 onClick={() => {
                   setRestorePath('passphrase');
@@ -1713,11 +1724,11 @@ export function SoverentityFrontend({
                 style={{ ...s.backBtn, marginTop: 12, alignSelf: 'center' }}
               >
                 I have my passphrase
-              </button>
+              </button>}
               <p style={s.footer}>
                 Recovery runs locally on this device with the backup file you selected.
-                <br />
-                Contacts sealed under the passphrase are not restored on this path.
+                {!wordsOnly && <><br />
+                Contacts sealed under the passphrase are not restored on this path.</>}
               </p>
             </>
           ) : (

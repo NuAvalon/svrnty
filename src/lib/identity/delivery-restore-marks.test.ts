@@ -47,8 +47,8 @@ test('S2 each restore entry point marks, by name', () => {
   const store = read('src/lib/identity/client-store.ts');
   const importAll = store.slice(store.indexOf('export async function importAll('), store.indexOf('export async function importAll(') + 3500);
   assert.match(importAll, /writeDeliveryDefaultIfAbsent\(/, 'importAll');
-  const vault = store.slice(store.indexOf('export async function importVaultContentsReport('), store.indexOf('export async function importVaultContentsReport(') + 3500);
-  assert.match(vault, /writeDeliveryDefaultIfAbsent\(/, 'importVaultContentsReport');
+  const lists = store.slice(store.indexOf('export async function bringListsBack('), store.indexOf('export async function bringListsBack(') + 3500);
+  assert.match(lists, /writeDeliveryDefaultIfAbsent\(/, 'bringListsBack: the vault with its password, and the words with a v5 file');
   assert.match(read('src/components/recovery/seedVaultRestore.ts'), /markDeliveryDefaultUnknown\(fingerprint\)/, 'seed-only restore');
   const bi = read('src/lib/identity/browser-identity.ts');
   const importIdentity = bi.slice(bi.indexOf('async importIdentity('), bi.indexOf('async importIdentity(') + 900);

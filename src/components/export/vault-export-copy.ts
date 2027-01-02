@@ -31,6 +31,15 @@ export const VAULT_EXPORT_NO_ENVELOPE = "No backup was made. The part your recov
 /** The envelope is here, the key that locks the backup is missing or damaged (BackupWithoutFileKey, before any file is made). Reviewed copy: do not reword it here. */
 export const VAULT_EXPORT_NO_FILE_KEY = "No backup was made. The key on this phone that locks your backups is missing or damaged; your identity itself still works. Trying again won't help. Typing your recovery words on this phone repairs it.";
 
+/** The field under that sentence, which mends it (FileKeyRepair.tsx). Reviewed copy: do not reword it here. */
+export const FILE_KEY_REPAIR = Object.freeze({
+  label: 'Your recovery words',
+  placeholder: '24 words, separated by spaces',
+  button: 'Repair',
+  done: 'Repaired. You can make a backup now.',
+  refused: "These words don't open this identity. Nothing was changed.",
+});
+
 /**
  * The lines of the export screen for an identity whose keys come from the recovery words and a second secret: its file holds no key, and a new phone needs the words
  * AND the file. Everybody else keeps the lines in the dialog. Reviewed copy: do not reword it here.
