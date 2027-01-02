@@ -146,15 +146,17 @@ test('T5 every row the app was seen to write belongs to exactly one entry, and t
   assert.deepEqual(sorted(STORED_THINGS.filter((t) => t.at.in !== 'database' && !hit.has(t.name)).map((t) => t.name)), NEVER_WRITTEN);
 });
 
-test('T7 the table only says: it imports nothing, calls nothing that reads or writes, and the only shipped files that use it are the two of the walk', () => {
+test('T7 the table only says: it imports nothing, calls nothing that reads or writes, and the only shipped files that use it are the two of the walk and the two of the password change', () => {
   // Three guards elsewhere let this one file name rows that only their own store may write (gate-claim-glue G35, know-clock-ports KC10, owner-data-start-over T7+). This is what they rely on.
   const table = code(join(SRC, 'lib/identity/sealed-stores.ts'));
   assert.ok(table.includes('STORED_THINGS'), 'the table is found');
   assert.doesNotMatch(table, /^\s*import\b|\bimport\(|\brequire\(|indexedDB|localStorage|\bawait\b|\basync\b|\.(?:put|add|delete|get|cas)\(/m);
   assert.ok(outside.length > 20, `control: app/ was walked (${outside.length})`);
-  assert.deepEqual([...sources, ...outside].filter((s) => /sealed-stores(?:\.(?:ts|js))?['"`]/.test(s.text)).map((s) => s.p), ['lib/identity/client-store.ts', 'lib/identity/sealed-walk.ts'], 'another file that uses the table: look at the three guards first, then name it here');
+  assert.deepEqual([...sources, ...outside].filter((s) => /sealed-stores(?:\.(?:ts|js))?['"`]/.test(s.text)).map((s) => s.p), ['lib/identity/client-store.ts', 'lib/identity/reseal-plan.ts', 'lib/identity/reseal-rules.ts', 'lib/identity/sealed-walk.ts'], 'another file that uses the table: look at the three guards first, then name it here');
   // Looked at for the walk: client-store.ts is the one file all three guards allow anyway, and sealed-walk.ts only joins two lists and reads no store.
   assert.doesNotMatch(code(join(SRC, 'lib/identity/sealed-walk.ts')), /indexedDB|localStorage|\bawait\b|\basync\b|\btx[A-Z]\w*\(|client-store/);
+  // Looked at for the password change: both only get rows handed in and give rows back. Whatever calls them writes, and that is the caller's to show.
+  for (const f of ['plan', 'rules', 'book', 'carrier', 'people']) assert.doesNotMatch(code(join(SRC, `lib/identity/reseal-${f}.ts`)), /indexedDB|localStorage|\btx[A-Z]\w*\(|\bopenDB\b|client-store/, `reseal-${f}.ts touches no store`);
 });
 
 test('T6 every entry has exactly one answer to "what if it can\'t be opened", and a strict one says which state', () => {

@@ -41,6 +41,9 @@ const sources = (dir: string): string[] => readdirSync(dir).flatMap((f) => {
   if (statSync(p).isDirectory()) return f === 'node_modules' ? [] : sources(p);
   return /\.(ts|tsx)$/.test(f) && !/\.test\.(ts|tsx)$/.test(f) ? [p] : [];
 });
+/** The password change's own seals, by file: what each call hands in. */
+const resealCalls = (): Record<string, string[]> => Object.fromEntries(readdirSync(join(root, 'lib/identity')).filter((f) => /^reseal-.*\.ts$/.test(f) && !/\.test\./.test(f)).sort()
+  .map((f): [string, string[]] => [f, [...readFileSync(join(root, 'lib/identity', f), 'utf8').matchAll(/encryptContactRecord\(([^()]*)\)/g)].map((m) => m[1])]).filter(([, c]) => c.length));
 
 test('S1 every encryptContactRecord(<the snapshot key>, <RESERVED_ID>, ...) call site in src/ uses an id whose class is stated', () => {
   const ids = new Set([...listed, ...caches].map((l) => l.recordId));
@@ -131,7 +134,16 @@ test('S3b the one sealed write whose record id is computed at the call is the wa
   assert.doesNotMatch(body('export async function exportAll('), /meet_answer|[mM]eetAnswer/);
 });
 
-test('S4 every encryptContactRecord( call in src/ is one S1, S3 or S3b recognises (a call with another key variable, or a lowercase id, cannot slip past them)', () => {
+test('S3c the plan of a new password seals rows that are there already, under the fresh key and the name the row has: one call for the contact book, one for everything else', () => {
+  // Which rows those are is no decision of these two files: every entry of the table has its answer (reseal-rules.ts), and a row the table doesn't know stops the change.
+  assert.deepEqual(resealCalls(), { 'reseal-book.ts': ['fresh.session, id as string, owner, value'], 'reseal-plan.ts': ['key, sealedAs, owner, value'] }, 'another one needs a review');
+  const plan = readFileSync(join(root, 'lib/identity/reseal-plan.ts'), 'utf8');
+  const keys = [...plan.matchAll(/sealPayload\(([^,()]+),/g)].map((m) => m[1]).filter((k) => k !== 'key: CryptoKey');
+  assert.ok(keys.length >= 4, `the uses are found (found ${keys.length})`);
+  assert.deepEqual([...new Set(keys)], ['fresh.session'], 'never under the old key');
+});
+
+test('S4 every encryptContactRecord( call in src/ is one S1, S3, S3b or S3c recognises (a call with another key variable, or a lowercase id, cannot slip past them)', () => {
   let all = 0, s1 = 0, s3 = 0, s3b = 0;
   for (const file of sources(root)) {
     // code only: a comment that names the function is not a call
@@ -143,7 +155,8 @@ test('S4 every encryptContactRecord( call in src/ is one S1, S3 or S3b recognise
     s3b += [...text.matchAll(/encryptContactRecord\(\s*(?:snap\.key|snapshot\(\)\.key)\s*,\s*[a-z][A-Za-z0-9_]*\([^()]*\)\s*,/g)].length;
   }
   assert.ok(all >= 7, `the calls are found (found ${all})`);
-  assert.equal(all, s1 + s3 + s3b, `${all} encryptContactRecord( calls in src/ but S1, S3 and S3b recognise ${s1 + s3 + s3b}: a sealed record written another way is not covered by the list`);
+  const s3c = Object.values(resealCalls()).flat().length;
+  assert.equal(all, s1 + s3 + s3b + s3c, `${all} encryptContactRecord( calls in src/ but S1, S3, S3b and S3c recognise ${s1 + s3 + s3b + s3c}: a sealed record written another way is not covered by the list`);
 });
 
 // ---- the restore's passphrase check also opens EVERY beacon pair and latch row (collections, not single records) ----
