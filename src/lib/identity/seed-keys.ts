@@ -57,6 +57,22 @@ export function deriveIdentityKeyMaterial(masterSecret: Uint8Array, epoch: numbe
   }
 }
 
+/**
+ * The passphrase inside the key record of an identity with a vault secret. The chats on a phone are sealed under it (messaging/store.ts), so keys made again
+ * from the words and the same vault secret have to come with the same one; drawn anew it would leave every chat there closed for good.
+ * Whoever can make it can make the key it wraps. Only with a vault secret: an identity from the words alone has a drawn one, carried in its envelope.
+ * Another vault secret or another epoch gives another passphrase, so a change of keys has to take the old one along or seal the chats again.
+ */
+export function deriveKeyPassphrase(masterSecret: Uint8Array, epoch: number, vaultSecret: Uint8Array): string {
+  if (!(masterSecret instanceof Uint8Array) || masterSecret.length !== 32) throw new TypeError('Expected a 32-byte master secret');
+  if (!Number.isInteger(epoch) || epoch < 0 || epoch >= 2 ** 32) throw new RangeError('Expected a uint32 epoch');
+  const salt = saltFromVaultSecret(vaultSecret);
+  if (!salt) throw new TypeError('Expected a vault secret');
+  const prk = extract(sha256, masterSecret, salt);
+  const seed = expand(sha256, prk, utf8ToBytes(`svrnty:identity-key:v2:epoch-${epoch}:classical-passphrase`), 32);
+  try { return btoa(String.fromCharCode(...seed)); } finally { prk.fill(0); seed.fill(0); }
+}
+
 const created = Date.parse('2026-01-01T00:00:00Z');
 
 // RFC 4880 MPI bit length excludes leading zero bits, including whole zero octets.

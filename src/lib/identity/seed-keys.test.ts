@@ -8,7 +8,7 @@ import { ml_dsa87 } from '@noble/post-quantum/ml-dsa.js';
 import { signWithEnvelope, verifyWithEnvelope } from '../crypto/sign-envelope';
 import { encPubFromArmoredPublicKey, mintCanonicalFingerprint } from './fingerprint';
 import { extractRawEnc, extractRawSign } from './raw-sign';
-import { deriveIdentityKeyMaterial as derive, openPgpIdentityKeyFromRaw } from './seed-keys';
+import { deriveIdentityKeyMaterial as derive, deriveKeyPassphrase, openPgpIdentityKeyFromRaw } from './seed-keys';
 import acvp from './seed-keys.acvp.json';
 
 // scripts/seed-keys-kat.py supplies the four seeds and classical points for each input.
@@ -213,6 +213,18 @@ test('envelope signature and OpenPGP encryption round trips', async () => {
     decryptionKeys: await pgp.decryptKey({ privateKey, passphrase }),
   });
   assert.equal(result.data, text);
+});
+
+test('the passphrase made from the words and the vault secret: fixed values from a second program (Python, RFC 5869)', () => {
+  const master = Uint8Array.from({ length: 32 }, (_, i) => i);
+  const secret = new Uint8Array(32).fill(7);
+  assert.equal(deriveKeyPassphrase(master, 0, secret), 'ge0eeJTgzWmzAck1b/cKzSi/KUFTbhghYI62MzZbdWo=');
+  assert.equal(deriveKeyPassphrase(master, 1, secret), 'IObkTRsAV6++xomK5qtzaKi7J3Fl78ravEUbg2hwJ84=');
+  assert.notEqual(deriveKeyPassphrase(master, 0, new Uint8Array(32).fill(8)), deriveKeyPassphrase(master, 0, secret));
+  // Never from the words alone, and never from a secret that protects nothing.
+  for (const bad of [undefined, null, new Uint8Array(32), new Uint8Array(31).fill(7)]) assert.throws(() => deriveKeyPassphrase(master, 0, bad as Uint8Array), TypeError);
+  assert.throws(() => deriveKeyPassphrase(new Uint8Array(31), 0, secret), TypeError);
+  for (const epoch of [-1, 0.5, 2 ** 32, NaN]) assert.throws(() => deriveKeyPassphrase(master, epoch, secret), RangeError);
 });
 
 test('reject invalid inputs and non-string or empty passphrases', async () => {

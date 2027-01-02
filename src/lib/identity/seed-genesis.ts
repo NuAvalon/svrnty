@@ -4,7 +4,7 @@ import { serializeKeypairBundle } from '../crypto/pq';
 import { decryptVault, type KeyVault, type PrivateKeyBundle } from '../crypto/recovery';
 import { equalBytes } from '@noble/curves/utils.js';
 import { vaultSecretField, vaultSecretOf } from '../crypto/vault-secret';
-import { deriveIdentityKeyMaterial, encodeSeedDocument, openPgpIdentityKeyFromRaw } from './seed-keys';
+import { deriveIdentityKeyMaterial, deriveKeyPassphrase, encodeSeedDocument, openPgpIdentityKeyFromRaw } from './seed-keys';
 
 /**
  * Both sign-ups ask this before their first write: the envelope just made, opened with the words' secret, gives back this very second secret, and the two
@@ -30,7 +30,7 @@ export async function seedGenesis(masterSecret: Uint8Array, vaultSecret?: Uint8A
   const material = deriveIdentityKeyMaterial(masterSecret, 0, vaultSecret);
   try {
     const { first, firstKeys } = encodeSeedDocument(masterSecret, material);
-    const passphrase = btoa(String.fromCharCode(...crypto.getRandomValues(new Uint8Array(32))));
+    const passphrase = vaultSecret ? deriveKeyPassphrase(masterSecret, 0, vaultSecret) : btoa(String.fromCharCode(...crypto.getRandomValues(new Uint8Array(32))));
     const { privateKeyArmored: privateKey, publicKeyArmored: publicKey } =
       await openPgpIdentityKeyFromRaw(material, { passphrase });
     const pq = serializeKeypairBundle({
