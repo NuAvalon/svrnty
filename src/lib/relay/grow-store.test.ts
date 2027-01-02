@@ -586,7 +586,6 @@ test('only the Grow sheet and the invite maker ask for it, never a recovery piec
     for (const line of readFileSync(join(root, top, f), 'utf8').split('\n')) if (/(?<!function )\bcreateRelay\(/.test(line)) calls.push(`${f}: ${/\bkeep\b/.test(line) ? 'kept' : 'not kept'}`);
   }
   assert.deepEqual(calls.sort(), [
-    'components/Ceremony.tsx: not kept',
     'components/ContactManagement.tsx: not kept',
     'components/ContactShareDialog.tsx: not kept',
     'components/GrowSheet.tsx: kept',

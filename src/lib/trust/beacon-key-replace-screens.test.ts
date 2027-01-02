@@ -22,7 +22,7 @@ const text = (r: string) => codeOnly(SRC.find((f) => rel(f.path) === r)!.text);
 
 const SCREENS = ['components/ContactManagement.tsx', 'components/JoinerCeremony.tsx'];
 // the views an in-person exchange renders, some of them to the OTHER person: none may show a key replacement
-const EXCHANGE_VIEWS = ['components/Ceremony.tsx', 'components/GrowSheet.tsx', 'components/GrowSurface.tsx', 'components/GrowGatePanel.tsx', 'components/verify/VerifySheet.tsx'];
+const EXCHANGE_VIEWS = ['components/GrowSheet.tsx', 'components/GrowSurface.tsx', 'components/GrowGatePanel.tsx', 'components/verify/VerifySheet.tsx'];
 
 test('KS1 only the two intake screens import the key replacement and its words: a new importer fails here until it is reviewed (the guard FIRES on a synthetic one)', () => {
   const RE = /beacon-key-intake-real|beacon-key-replace-copy/;

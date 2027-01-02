@@ -141,8 +141,8 @@ export async function verifySignedIdentityCard(
   );
 }
 
-// ── SEND side: assemble + sign a card from a stored identity (both send-paths share this) ────
-// Ceremony (relay) and ContactManagement (QR/copy) both call this so the signed shape can NEVER
+// ── SEND side: assemble + sign a card from a stored identity (every send path shares this) ────
+// Every send path reaches it through own-card.ts (ContactManagement, GrowSheet, SoverentityFrontend), so the signed shape can NEVER
 // drift between carriers. pq_* come from the identity's post_quantum block (its PUBLIC keys); a
 // v1/no-PQ identity yields '' → the card is signed over the ABSENCE, which the receiver reads as
 // branch-4a (quiet, no pq). Signing needs the classical private key ⇒ the session must be unlocked;

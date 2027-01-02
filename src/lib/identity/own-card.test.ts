@@ -145,6 +145,6 @@ test('B8 one builder: no screen calls the signer itself, and the signer never re
   const naming = (re: RegExp) => all.filter((p) => re.test(code(p))).map((p) => relative(ROOT, p)).sort();
   assert.deepEqual(naming(/\bbuildSignedIdentityCard\b/), ['src/lib/identity/headless-mint.ts', 'src/lib/identity/identity-card-sign.ts', 'src/lib/identity/own-card.ts']);
   assert.deepEqual(naming(/\bsignIdentityCard\b/), ['src/lib/identity/identity-card-sign.ts']);
-  assert.deepEqual(naming(/\bbuildOwnCard\b/), ['src/components/Ceremony.tsx', 'src/components/ContactManagement.tsx', 'src/components/GrowSheet.tsx', 'src/components/SoverentityFrontend.tsx', 'src/lib/identity/own-card.ts']);
+  assert.deepEqual(naming(/\bbuildOwnCard\b/), ['src/components/ContactManagement.tsx', 'src/components/GrowSheet.tsx', 'src/components/SoverentityFrontend.tsx', 'src/lib/identity/own-card.ts']);
   assert.doesNotMatch(code(join(ROOT, 'src/lib/identity/identity-card-sign.ts')), /device_mailbox/);
 });
