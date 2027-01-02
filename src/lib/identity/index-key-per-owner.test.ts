@@ -11,7 +11,7 @@ import { generateKey, readPrivateKey, decryptKey } from 'openpgp';
 import * as store from '@/lib/identity/client-store';
 import { mintCanonicalFingerprint } from '@/lib/identity/fingerprint';
 import { generatePQKeypairBundle, uint8ToBase64 } from '@/lib/crypto/pq';
-import { deriveContactCryptoKeys, deriveOwnerIndexKey, blindFingerprint, encryptContactRecord } from '@/lib/identity/contact-crypto';
+import { deriveContactCryptoKeys, deriveOwnerIndexKey, blindFingerprint, decryptContactRecord, encryptContactRecord } from '@/lib/identity/contact-crypto';
 import { beaconRowAad, beaconRowPrefixes } from '@/lib/trust/beacon-ports';
 import { emptySuppression } from '@/lib/trust/suppression';
 import { SAFETY_BOOK_LOCK } from '@/lib/contacts/safety-write';
@@ -320,6 +320,78 @@ test('T10 an unopenable latch whose person IS a latch target is rebuilt in the S
   await add(B, Z, 'Z'); // back in the book (re-added, then Trusted: the book governs)
   await putRaw('settings', { key: latchKey(B, await store.beaconPairIdFor(B, Z.fingerprint)), value: 'garbage' });
   assert.deepEqual(await migrate(B), { outcome: 'stalled', reason: 'cant_rebuild' });
+});
+
+// ── T17: a contact that is filed under something else than the id its keys give ─────────────────────────────────────────────
+/** Files the owner's only contact under another string, the way an older build or a card with a prefix left it: the same row, the same keys. */
+async function refile(o: string, filed: string): Promise<void> {
+  const raw = (await contactsOf(o))[0] as Record<string, unknown> & { id: string; iv: string; ciphertext: string; enc_version: number };
+  const rec = await decryptContactRecord<Record<string, unknown>>(await sessionKey(), raw.id, o, raw);
+  await putRaw('contacts', { ...raw, ...(await encryptContactRecord(await sessionKey(), raw.id, o, { ...rec, fingerprint: filed })) });
+}
+/** What an Unblock leaves: the list entry is gone, the stop stays. */
+const stopOnly = async (o: string, durable: string) => { const p = store.blockLatchPortsFor(o); await p.latch.setLatched(await p.pairIdFor(durable), 'local'); };
+const OTHER_ID = 'e7'.repeat(32);
+const FILED: Array<[string, (fp: string) => string]> = [
+  ['its own id (control)', (fp) => fp],
+  ['its id in capitals with colons', (fp) => fp.toUpperCase().match(/.{4}/g)!.join(':')],
+  ['a 16-letter prefix', (fp) => fp.slice(0, 16)],
+  ['another full id', () => OTHER_ID],
+];
+for (const [how, filed] of FILED) {
+  test(`T17 blocked and unblocked again, filed under ${how}: the owner migrates and the stop holds under the new name`, { timeout: 60_000 }, async () => {
+    await fresh();
+    const A = owner();
+    const P = await keyset('t17');
+    await add(A, P);
+    await refile(A, filed(P.fingerprint));
+    await stopOnly(A, P.fingerprint);
+    const before = await beaconKeys(A);
+    const r = await migrate(A);
+    assert.equal(r.outcome, 'migrated');
+    assert.equal(r.outcome === 'migrated' && r.beaconRows, 1);
+    const after = await beaconKeys(A);
+    assert.equal(after.length, 1);
+    assert.notDeepEqual(after, before, 'the stop has its new name');
+    assert.equal(await kindOf(A, P.fingerprint), 'removed', 'and is found by the person');
+  });
+}
+
+test('T17b a removed person whose row is filed under another id: a stop that will not open is still rebuilt (the keys\' id is not taken for "in the book")', { timeout: 60_000 }, async () => {
+  await fresh();
+  const A = owner();
+  const P = await keyset('t17b');
+  await add(A, P);
+  await refile(A, OTHER_ID);
+  await store.recordRemovedContact(A, P.fingerprint);
+  await putRaw('settings', { key: latchKey(A, await store.beaconPairIdFor(A, P.fingerprint)), value: 'garbage' });
+  const r = await migrate(A);
+  assert.equal(r.outcome, 'migrated');
+  assert.equal(r.outcome === 'migrated' && r.rebuilt, 1);
+  assert.equal(await kindOf(A, P.fingerprint), 'removed');
+});
+
+test('T17c a stop that names nobody in the book still blocks the marker, also beside a contact filed under another id', { timeout: 60_000 }, async () => {
+  await fresh();
+  const A = owner();
+  const P = await keyset('t17c');
+  await add(A, P);
+  await refile(A, OTHER_ID);
+  await stopOnly(A, peer('6'));
+  assert.deepEqual(await migrate(A), { outcome: 'stalled', reason: 'unopenable_latch' });
+  assert.equal(await setting(store.indexV2MarkerKey(A)), undefined);
+  assert.equal(await kindOf(A, peer('6')), 'removed');
+});
+
+test('T17d a stop on the id the contact is FILED under (not the one its keys give) moves too', { timeout: 60_000 }, async () => {
+  await fresh();
+  const A = owner();
+  const P = await keyset('t17d');
+  await add(A, P);
+  await refile(A, OTHER_ID);
+  await stopOnly(A, OTHER_ID);
+  assert.equal((await migrate(A)).outcome, 'migrated');
+  assert.equal(await kindOf(A, OTHER_ID), 'removed');
 });
 
 // ── T11/T12/T13: locks and the counter ───────────────────────────────────────────────────────────────────────────────────────────────────────
