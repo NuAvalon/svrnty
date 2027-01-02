@@ -8,21 +8,25 @@ import { ml_dsa87 } from '@noble/post-quantum/ml-dsa.js';
 import { ml_kem1024 } from '@noble/post-quantum/ml-kem.js';
 import { enums, type PrivateKey, readPrivateKey, reformatKey } from 'openpgp';
 import { RELAY_NEUTRAL_USER_ID } from '../relay/relay-public-key';
+import { saltFromVaultSecret } from '../crypto/vault-secret';
 import { deriveCanonicalFingerprintHex } from './fingerprint';
 
-// The caller owns the master secret and all returned private material.
-export function deriveIdentityKeyMaterial(masterSecret: Uint8Array, epoch: number) {
+// The caller owns the master secret, the vault secret and all returned private material.
+// With a vault secret the words alone don't make these keys. Without one: the bytes of every identity made so far.
+export function deriveIdentityKeyMaterial(masterSecret: Uint8Array, epoch: number, vaultSecret?: Uint8Array) {
   if (!(masterSecret instanceof Uint8Array) || masterSecret.length !== 32) {
     throw new TypeError('Expected a 32-byte master secret');
   }
   if (!Number.isInteger(epoch) || epoch < 0 || epoch >= 2 ** 32) {
     throw new RangeError('Expected a uint32 epoch');
   }
+  const salt = saltFromVaultSecret(vaultSecret);
+  const version = salt ? 'v2' : 'v1';
 
-  const prk = extract(sha256, masterSecret);
+  const prk = extract(sha256, masterSecret, salt);
   const seeds: Uint8Array[] = [];
   function derive(label: string, length = 32) {
-    const info = utf8ToBytes(`svrnty:identity-key:v1:epoch-${epoch}:${label}`);
+    const info = utf8ToBytes(`svrnty:identity-key:${version}:epoch-${epoch}:${label}`);
     const seed = expand(sha256, prk, info, length);
     seeds.push(seed);
     return seed;

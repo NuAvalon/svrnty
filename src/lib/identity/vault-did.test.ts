@@ -126,7 +126,7 @@ before(async () => {
   const backup = await store.exportAll(owner, true, 'defer-book');
   const { contacts, identityMembers } = await store.readVaultBook(owner);
   file = createVaultContents(backup.identity, { classical: backup.keys!, pq: backup.pq_keys, ...identityMembers },
-    { contacts, edges: [] } as never, { safeWord: '' }, { encrypted_keys: 'test', iv: 'test', master_secret_hash: 'test' });
+    { contacts, edges: [] } as never, { safeWord: '' }, { encrypted_keys: 'test', iv: 'test', auth_tag: 'test', master_secret_hash: 'test' });
 });
 
 test('V1 V2 V7 sealed file restores both forms of Verify on an empty device', async () => {

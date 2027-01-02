@@ -6,6 +6,7 @@
 import { errorTag } from '@/lib/error-tag';
 import { dbUpgradeBlockedMessage } from '@/lib/db-upgrade-blocked';
 import { BlocksIncompleteError } from '@/lib/trust/block-latch';
+import { BackupWithoutEnvelope } from '@/lib/crypto/recovery-envelope';
 import { keyRefusalLine } from '@/lib/identity/key-epoch-copy';
 
 export const VAULT_EXPORT_FAILED = "The vault export didn't finish. Try again.";
@@ -24,9 +25,13 @@ export const VAULT_EXPORT_SLOW_AFTER_MS = 5000;
  */
 export const VAULT_EXPORT_BLOCKS_REFUSED = "We couldn't add your list of blocked and removed people to this backup, so no backup was made and nothing was exported. Lock the app, unlock it again, and try once more.";
 
+/** Refused because the keys need what only the recovery envelope holds, and it is missing or damaged here (BackupWithoutEnvelope, before any file is made). Reviewed copy: do not reword it here. */
+export const VAULT_EXPORT_NO_ENVELOPE = "No backup was made. The part your recovery words open is missing or damaged on this phone, and without it a backup couldn't bring this identity back with your words.";
+
 /** The sentence for a failed vault export: the blocked-upgrade sentence for that coded stop, else the fixed one (the real error is logged by tag only). */
 export function vaultExportFailureMessage(err: unknown): string {
   if (err instanceof BlocksIncompleteError) return VAULT_EXPORT_BLOCKS_REFUSED; // an expected, named refusal: not logged as an unknown failure
+  if (err instanceof BackupWithoutEnvelope) return VAULT_EXPORT_NO_ENVELOPE;
   const refused = keyRefusalLine(err, 'export'); // refused before any file is made
   if (refused !== null) return refused;
   const blocked = dbUpgradeBlockedMessage(err);

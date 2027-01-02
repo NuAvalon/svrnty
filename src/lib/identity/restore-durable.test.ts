@@ -127,7 +127,7 @@ test('G2 seed restore still pins the claimed fp from INSIDE the bundle (omit/tam
 
 test('G3 both mint paths seal a genesis durable record into the seed bundle', () => {
   for (const p of ['./browser-identity.ts', './core.ts']) {
-    assert.match(code(read(p)), /await seedGenesis\(masterSecret\)/);
+    assert.match(code(read(p)), /await seedGenesis\(masterSecret, vaultSecret\)/);
     const s = code(read('./seed-genesis.ts'));
     const i = s.indexOf('const keyBundle: PrivateKeyBundle = {');
     assert.ok(i >= 0, p);

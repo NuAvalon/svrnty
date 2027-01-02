@@ -1,0 +1,307 @@
+// src/lib/identity/two-half-keys.test.ts
+// Keys made from the recovery words AND a second secret that lies in the recovery envelope: sign-up, and the way back with words + file. The switch is off
+// in the app; the tests hand it in.
+// Run: npx tsx --test src/lib/identity/two-half-keys.test.ts
+import 'fake-indexeddb/auto';
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdtemp, readFile, readdir, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import * as store from './client-store';
+import { browser, password, reset, setup } from './own-document-test-kit';
+import { SoverentityIdentity } from './core';
+import { buildOwnCard } from './own-card';
+import { marksSecret, WORDS_AND_SECRET } from './keys-from';
+import { deriveIdentityKeyMaterial } from './seed-keys';
+import { assertSignUpCanComeBack } from './seed-genesis';
+import { mailboxRootFromMasterSecret } from '../crypto/mailbox-auth-seed';
+import { deriveDeviceMailboxKeypair } from '../crypto/mailbox-keys';
+import { mailboxPublicOf } from './device-mailbox';
+import { createKeyVault, decryptVault, seedPhraseToMasterSecret, type KeyVault, type PrivateKeyBundle } from '../crypto/recovery';
+import { vaultSecretField, vaultSecretOf } from '../crypto/vault-secret';
+import { createVaultContents, packVault } from '../sync/vault';
+import { NeedsBackupFile, restoreIdentityFromSeed, restoreIdentityFromSeedVault } from '../../components/recovery/seedVaultRestore';
+
+const USER = { name: 'Two Halves', email: 'two@x.test' };
+const two = () => browser.generateIdentity(USER, { unlockPassphrase: password, twoHalfKeys: true });
+const one = () => browser.generateIdentity(USER, { unlockPassphrase: password });
+const masterOf = (words: string) => seedPhraseToMasterSecret(words);
+const bundleOf = (vault: KeyVault, words: string) => decryptVault(vault, masterOf(words));
+/** The same envelope with another bundle in it: only somebody with the words can make one. */
+const reseal = async (bundle: PrivateKeyBundle, words: string, fp: string) => (await createKeyVault(bundle, 3, 5, fp, masterOf(words), { createShards: false })).vault;
+let body: Promise<ArrayBuffer> | undefined;
+/** A backup file with this envelope at its end. A restore with the words reads nothing else of it, so the slow password seal is made once (T5 takes a whole real file). */
+async function fileWith(envelope: unknown): Promise<ArrayBuffer> {
+  body ??= packVault(createVaultContents({} as never, { classical: { privateKey: '', passphrase: '' }, pq: null } as never, { contacts: [], edges: [] } as never, {} as never, null), password);
+  const [head, tail] = [new Uint8Array(await body), new TextEncoder().encode(JSON.stringify(envelope))];
+  const out = new Uint8Array(head.length + tail.length);
+  out.set(head);
+  out.set(tail, head.length);
+  return out.buffer;
+}
+const rootHeld = async (fp: string) => { const r = await store.loadMailboxAuthRoot(fp); return r && { generation: r.generation, root: Buffer.from(r.root).toString('hex') }; };
+const hex = (b: Uint8Array) => Buffer.from(b).toString('hex');
+async function everyRow(): Promise<Record<string, unknown[]>> {
+  const db = await new Promise<IDBDatabase>((ok) => { const r = indexedDB.open('svrnty'); r.onsuccess = () => ok(r.result); });
+  const out: Record<string, unknown[]> = {};
+  for (const name of Array.from(db.objectStoreNames)) out[name] = await new Promise((ok) => { const g = db.transaction(name).objectStore(name).getAll(); g.onsuccess = () => ok(g.result); });
+  db.close();
+  return out;
+}
+
+test('T5 sign-up with both halves, then words + file on a clean device: the same keys, mailbox root, device mailbox and document, and the mark is there', async () => {
+  const made = await setup(two);
+  const { fp, words, doc, vault, contents } = made;
+  const s = vaultSecretOf(await bundleOf(vault, words))!;
+  assert.equal(s.length, 32);
+  assert.notEqual(deriveIdentityKeyMaterial(masterOf(words), 0).fingerprint, fp, 'the words alone make other keys');
+  assert.equal(deriveIdentityKeyMaterial(masterOf(words), 0, s).fingerprint, fp);
+  const before = { root: await rootHeld(fp), box: (await store.getMyDeviceMailbox(fp))!.fp, pub: (await store.loadIdentity(fp)).device_mailbox };
+  assert.deepEqual(before.root, { generation: 0, root: hex(mailboxRootFromMasterSecret(masterOf(words), 0, s)) });
+  assert.deepEqual(before.pub, mailboxPublicOf(deriveDeviceMailboxKeypair(masterOf(words), 0, s)));
+  assert.equal((await store.loadIdentity(fp)).keys_from, WORDS_AND_SECRET);
+
+  const file = await packVault(contents, password);
+  await reset();
+  const r = await restoreIdentityFromSeedVault(file, words, password, 'lost_locked');
+  assert.equal(r.fingerprint, fp);
+  const row = await store.loadIdentity(fp);
+  assert.deepEqual([row.keys_from, row.seed_derived, row.identity.public_key === contents.identity.identity.public_key, row.post_quantum.kem_public_key], [WORDS_AND_SECRET, true, true, contents.identity.post_quantum!.kem_public_key]);
+  assert.deepEqual({ root: await rootHeld(fp), box: (await store.getMyDeviceMailbox(fp))!.fp, pub: row.device_mailbox }, before);
+  const back = await store.ownDocument(fp);
+  assert.ok(typeof back === 'object');
+  assert.deepEqual([back.did, back.stateHash], [doc.did, doc.stateHash]);
+  assert.deepEqual(vaultSecretOf(await bundleOf((await store.exportAll(fp, true)).vault as KeyVault, words)), s, 'and the next backup holds it again');
+});
+
+test('T12 the same words with two second secrets: two fingerprints, one id', async (t) => {
+  const draw = crypto.getRandomValues.bind(crypto);
+  const signUp = async (fill: number) => {
+    let n = 0;
+    const m = t.mock.method(crypto, 'getRandomValues', ((b: Uint8Array) => (n++ === 0 ? b.fill(5) : n === 2 ? b.fill(fill) : draw(b))) as never);
+    try { return await setup(two); } finally { m.mock.restore(); }
+  };
+  const a = await signUp(1);
+  const b = await signUp(2);
+  assert.equal(a.words, b.words, 'control: the same words');
+  assert.notEqual(a.fp, b.fp);
+  assert.equal(a.doc.did, b.doc.did);
+  assert.notEqual(a.doc.stateHash, b.doc.stateHash, 'the first state names the everyday keys');
+});
+
+test('T20 words + file brings back the mailbox root of the generation in the envelope', async () => {
+  const { fp, words, vault } = await setup(two);
+  const bundle = await bundleOf(vault, words);
+  const file = await fileWith(await reseal({ ...bundle, mailbox_generation: 1 }, words, fp));
+  await reset();
+  await restoreIdentityFromSeedVault(file, words, password, 'lost_locked');
+  assert.deepEqual(await rootHeld(fp), { generation: 1, root: hex(mailboxRootFromMasterSecret(masterOf(words), 1, vaultSecretOf(bundle))) });
+});
+
+test('T6 the opened envelope decides what the keys are made from: a planted mark goes, a missing or broken second secret stops the restore before any write', async () => {
+  const plain = await setup(one);
+  // (a) the file and the row say "words and a secret", the envelope knows better and the words alone fit
+  plain.contents.identity = { ...plain.contents.identity, keys_from: WORDS_AND_SECRET } as never;
+  const planted = await packVault(plain.contents, password); // a whole file: its identity carries the mark
+  await store.storeIdentity(plain.fp, await store.loadIdentity(plain.fp), WORDS_AND_SECRET);
+  await restoreIdentityFromSeedVault(planted, plain.words, password, 'lost_locked');
+  assert.equal(marksSecret(await store.loadIdentity(plain.fp)), false);
+
+  // (b) the keys need a second secret and the envelope has none, or a broken one
+  const { fp, words, vault } = await setup(two);
+  const good = await bundleOf(vault, words);
+  const field = good.vault_secret!;
+  const bad: Record<string, [unknown, string]> = {
+    missing: [undefined, 'seed-backup-identity-mismatch'],
+    null: [null, 'vault-recovery-unreadable'],
+    empty: ['', 'vault-recovery-unreadable'],
+    short: [btoa('x'.repeat(31)), 'vault-recovery-unreadable'],
+    zeros: [btoa('\0'.repeat(32)), 'vault-recovery-unreadable'],
+    'no base64': ['%%', 'vault-recovery-unreadable'],
+    'another spelling': [field.replace(/=$/, ''), 'vault-recovery-unreadable'],
+    bytes: [[1, 2, 3], 'vault-recovery-unreadable'],
+    'another secret': [vaultSecretField(new Uint8Array(32).fill(3)), 'seed-backup-identity-mismatch'],
+  };
+  await reset();
+  const before = await everyRow();
+  for (const [what, [value, code]] of Object.entries(bad)) {
+    const file = await fileWith(await reseal({ ...good, vault_secret: value as string }, words, fp));
+    await assert.rejects(restoreIdentityFromSeedVault(file, words, password, 'lost_locked'), { code }, what);
+    assert.deepEqual(await everyRow(), before, `${what}: nothing written`);
+  }
+});
+
+test('T14 with the words typed the envelope of the file replaces the one here: the words have just opened it', async () => {
+  const { fp, words, vault } = await setup(two);
+  const file = await fileWith(vault);
+  await store.storeVault(fp, { ...vault, encrypted_keys: 'dead' });
+  await restoreIdentityFromSeedVault(file, words, password, 'lost_locked');
+  assert.deepEqual(await store.loadVault(fp), vault);
+});
+
+test('T7 words alone: refused before any write with the switch on, as today with it off', async () => {
+  const { fp, words } = await setup(one);
+  await reset();
+  const before = await everyRow();
+  await assert.rejects(restoreIdentityFromSeed(words, password, 'lost_locked', true), NeedsBackupFile);
+  assert.deepEqual(await everyRow(), before);
+  assert.equal((await restoreIdentityFromSeed(words, password, 'lost_locked')).fingerprint, fp);
+});
+
+test('T10 switch off: no second secret in the envelope, no mark, and the keys of the words alone', async () => {
+  const { fp, words, vault } = await setup(one);
+  const bundle = await bundleOf(vault, words);
+  assert.equal('vault_secret' in bundle, false);
+  assert.equal(marksSecret(await store.loadIdentity(fp)), false);
+  assert.equal(deriveIdentityKeyMaterial(masterOf(words), 0).fingerprint, fp);
+});
+
+test('T18 the row has lost both marks: with a second secret in the envelope it is still no "older" identity, and another mailbox root is refused', async () => {
+  const { fp, words, vault } = await setup(two);
+  const file = await fileWith(vault);
+  const row = await store.loadIdentity(fp);
+  delete row.seed_derived;
+  await store.storeIdentity(fp, row, 'words');
+  await store.commitExtra(async () => ({ expects: [], ops: [{ store: 'mailbox_auth', delete: fp }] }));
+  await store.storeMailboxAuthRoot(fp, { generation: 0, counter: 0, root: new Uint8Array(32).fill(7) });
+  await assert.rejects(restoreIdentityFromSeedVault(file, words, password, 'lost_locked'), { code: 'mailbox-generation-mismatch' });
+  assert.equal((await rootHeld(fp))!.root, '07'.repeat(32));
+});
+
+test('T11 and T16: a second secret broken between drawing and storing stops the sign-up before the first write, and both secrets are wiped', async (t) => {
+  await reset();
+  const before = await everyRow();
+  const held: Uint8Array[] = [];
+  const draw = crypto.getRandomValues.bind(crypto);
+  t.mock.method(crypto, 'getRandomValues', ((b: Uint8Array) => { if (b instanceof Uint8Array && b.length === 32 && held.length < 2) held.push(b); return draw(b); }) as never);
+  // The envelope is sealed over JSON: what goes in is changed there, as a slip in the code would.
+  const real = JSON.stringify;
+  const s = t.mock.method(JSON, 'stringify', ((v: unknown, ...rest: never[]) => real((v as { vault_secret?: string } | null)?.vault_secret ? { ...(v as object), vault_secret: vaultSecretField(new Uint8Array(32).fill(4)) } : v, ...rest)) as never);
+  await assert.rejects(browser.prepareIdentity(USER, { twoHalfKeys: true }), /does not hold the second secret/);
+  s.mock.restore();
+  assert.equal(held.length, 2, 'control: the words\' secret and the second one');
+  for (const b of held) assert.deepEqual(b, new Uint8Array(32));
+  assert.deepEqual(await everyRow(), before);
+});
+
+test('T16 a good envelope whose second secret gives another fingerprint than this sign-up\'s is refused', async () => {
+  const { fp, words, vault } = await setup(two);
+  const s = vaultSecretOf(await bundleOf(vault, words))!;
+  await assertSignUpCanComeBack(vault, masterOf(words), s, fp);
+  await assert.rejects(assertSignUpCanComeBack(vault, masterOf(words), s, fp.replace(/^./, (c: string) => (c === 'a' ? 'b' : 'a'))), /do not make this identity/);
+});
+
+test('T16 the file store: a second secret broken before it is stored stops the sign-up, and the folder holds nothing of it', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'svrnty-two-half-'));
+  try {
+    const real = JSON.stringify;
+    let hit = 0;
+    const s = t.mock.method(JSON, 'stringify', ((v: unknown, ...rest: never[]) => real((v as { vault_secret?: string } | null)?.vault_secret ? (hit++, { ...(v as object), vault_secret: vaultSecretField(new Uint8Array(32).fill(4)) }) : v, ...rest)) as never);
+    await assert.rejects(new SoverentityIdentity({ storageDir: dir }).generateIdentity(USER, { twoHalfKeys: true }), /does not hold the second secret/);
+    s.mock.restore();
+    assert.ok(hit > 0, 'control: the envelope was changed');
+    assert.deepEqual(await readdir(dir), []);
+  } finally { await rm(dir, { recursive: true, force: true }); }
+});
+
+test('T11 a restore with the words wipes the second secret it took out of the envelope, after a success and after a refusal', async (t) => {
+  const { fp, words, vault } = await setup(two);
+  const good = await bundleOf(vault, words);
+  const other = vaultSecretField(new Uint8Array(32).fill(3));
+  const cases = { success: good.vault_secret!, refusal: other };
+  for (const [what, field] of Object.entries(cases)) {
+    const file = await fileWith(what === 'success' ? vault : await reseal({ ...good, vault_secret: field }, words, fp));
+    await reset();
+    const taken: Uint8Array[] = [];
+    const from = Uint8Array.from;
+    const m = t.mock.method(Uint8Array, 'from', function (this: typeof Uint8Array, ...a: Parameters<typeof from>) {
+      const out = Reflect.apply(from, this, a) as Uint8Array;
+      if (typeof a[0] === 'string' && Buffer.from(out).toString('base64') === field) taken.push(out); // the field read out of the opened envelope
+      return out;
+    } as never);
+    const run = restoreIdentityFromSeedVault(file, words, password, 'lost_locked');
+    try { if (what === 'success') await run; else await assert.rejects(run, { code: 'seed-backup-identity-mismatch' }); } finally { m.mock.restore(); }
+    assert.ok(taken.length > 0, `control, ${what}: it was taken out`);
+    for (const b of taken) assert.deepEqual(b, new Uint8Array(32), what);
+  }
+});
+
+test('T11 both secrets are wiped after a sign-up, after one that is thrown away, and after one that fails halfway', async (t) => {
+  const ends = {
+    done: async () => { const p = await browser.prepareIdentity(USER, { twoHalfKeys: true }); const w = p.seedPhrase.split(' '); await browser.commitIdentity(p, p.positions.map((index) => ({ index, word: w[index] })), password); return p; },
+    'thrown away': async () => { const p = await browser.prepareIdentity(USER, { twoHalfKeys: true }); browser.discardIdentity(p); return p; },
+    halfway: async () => {
+      const p = await browser.prepareIdentity(USER, { twoHalfKeys: true });
+      const w = p.seedPhrase.split(' ');
+      const put = IDBObjectStore.prototype.put;
+      const m = t.mock.method(IDBObjectStore.prototype, 'put', function (this: IDBObjectStore, ...a: [unknown, IDBValidKey?]) { if (this.name === 'vaults') throw new Error('full'); return put.apply(this, a); });
+      try { await assert.rejects(browser.commitIdentity(p, p.positions.map((index) => ({ index, word: w[index] })), password)); } finally { m.mock.restore(); }
+      return p;
+    },
+  };
+  for (const [what, run] of Object.entries(ends)) {
+    await reset();
+    const p = await run();
+    assert.ok(p.vaultSecret, 'control');
+    assert.deepEqual([p.masterSecret, p.vaultSecret], [new Uint8Array(32), new Uint8Array(32)], what);
+  }
+});
+
+test('T17 no mailbox root could be stored: with both halves the sign-up fails; with the words alone it goes on as today', async (t) => {
+  const add = IDBObjectStore.prototype.add;
+  const put = IDBObjectStore.prototype.put;
+  const fail = function (real: typeof add) { return function (this: IDBObjectStore, ...a: [unknown, IDBValidKey?]) { if (this.name === 'mailbox_auth') throw new Error('full'); return real.apply(this, a); }; };
+  t.mock.method(IDBObjectStore.prototype, 'add', fail(add));
+  t.mock.method(IDBObjectStore.prototype, 'put', fail(put));
+  await reset();
+  await assert.rejects(two(), /No mailbox root/);
+  assert.equal(await store.getActiveFingerprint(), null);
+  // Nothing of it stays, no private key either (the settings hold the device's own salt): the next sign-up starts clean.
+  assert.deepEqual(Object.entries(await everyRow()).filter(([, rows]) => rows.length > 0).map(([name]) => name), ['settings']);
+  t.mock.restoreAll();
+  const next = await two();
+  assert.equal(await store.getActiveFingerprint(), next.fingerprint);
+  t.mock.method(IDBObjectStore.prototype, 'add', fail(add));
+  t.mock.method(IDBObjectStore.prototype, 'put', fail(put));
+  await reset();
+  assert.ok((await one()).fingerprint);
+});
+
+test('T9 the second secret is in no row, file body, card or log line, and the mark is in no card', async (t) => {
+  const lines: unknown[][] = [];
+  for (const level of ['log', 'info', 'warn', 'error', 'debug'] as const) t.mock.method(console, level, (...a: unknown[]) => { lines.push(a); });
+  const { fp, words, vault, backup, contents } = await setup(two);
+  const s = Buffer.from(vaultSecretOf(await bundleOf(vault, words))!);
+  const needles = [s.toString('hex'), s.toString('base64'), s.toString('base64').replace(/=+$/, ''), s.toString('base64url'), [...s].join(',')];
+  const card = await buildOwnCard(await store.loadIdentity(fp));
+  assert.ok(card, 'control: there is a card');
+  const everything = JSON.stringify({ rows: await everyRow(), backup, contents, card, lines }, (_k, v) => (v instanceof Uint8Array ? [...v].join(',') : v));
+  assert.ok(everything.includes(fp), 'control: something was searched');
+  for (const n of needles) assert.ok(!everything.includes(n), n.slice(0, 6));
+  assert.ok(!JSON.stringify(card).includes('keys_from') && !JSON.stringify(card).includes(WORDS_AND_SECRET), 'the mark is in no card');
+  // Every sealed row opened again: the identity's keys, its mailbox, and the envelope as it lies there.
+  const opened = JSON.stringify([await store.loadKey(fp), await store.loadPQKeys(fp), await store.loadVault(fp), await store.loadIdentity(fp)]);
+  for (const n of needles) assert.ok(!opened.includes(n));
+});
+
+test('T8 the file store makes the same identity as the browser from the same words and second secret', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'svrnty-two-half-'));
+  const draw = crypto.getRandomValues.bind(crypto);
+  const fixed = async <T,>(run: () => Promise<T>): Promise<T> => {
+    let n = 0;
+    const m = t.mock.method(crypto, 'getRandomValues', ((b: Uint8Array) => (n++ === 0 ? b.fill(6) : n === 2 ? b.fill(8) : draw(b))) as never);
+    try { return await run(); } finally { m.mock.restore(); }
+  };
+  try {
+    const b = await fixed(() => setup(two));
+    const f = await fixed(() => new SoverentityIdentity({ storageDir: dir }).generateIdentity(USER, { twoHalfKeys: true }));
+    assert.deepEqual([f.seedPhrase, f.fingerprint, f.identity.device_mailbox], [b.words, b.fp, (await store.loadIdentity(b.fp)).device_mailbox]);
+    assert.equal((await bundleOf(f.vault, f.seedPhrase)).vault_secret, (await bundleOf(b.vault, b.words)).vault_secret);
+    assert.equal(JSON.parse(await readFile(join(dir, `${f.fingerprint}.json`), 'utf8')).keys_from, WORDS_AND_SECRET);
+    const plain = await new SoverentityIdentity({ storageDir: dir }).generateIdentity(USER);
+    assert.equal(marksSecret(JSON.parse(await readFile(join(dir, `${plain.fingerprint}.json`), 'utf8'))), false);
+    const secret = (await bundleOf(f.vault, f.seedPhrase)).vault_secret!;
+    for (const name of await readdir(dir)) assert.ok(!(await readFile(join(dir, name), 'utf8')).includes(secret), name);
+  } finally { await rm(dir, { recursive: true, force: true }); }
+});

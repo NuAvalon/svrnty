@@ -5,7 +5,8 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { VAULT_EXPORT_FAILED, vaultExportFailureMessage } from './vault-export-copy';
+import { VAULT_EXPORT_FAILED, VAULT_EXPORT_NO_ENVELOPE, vaultExportFailureMessage } from './vault-export-copy';
+import { BackupWithoutEnvelope } from '@/lib/crypto/recovery-envelope';
 import { DB_UPGRADE_BLOCKED_MESSAGE, DbUpgradeBlocked } from '@/lib/db-upgrade-blocked';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
@@ -37,6 +38,12 @@ test('VE3 the blocked-upgrade stop keeps its own sentence, by CODE (a look-alike
   assert.equal(lookalike.out, VAULT_EXPORT_FAILED);
 });
 
+test('VE3b no readable recovery envelope: its own sentence, not logged as an unknown failure', () => {
+  const r = quiet(() => vaultExportFailureMessage(new BackupWithoutEnvelope()));
+  assert.deepEqual([r.out, r.logged], [VAULT_EXPORT_NO_ENVELOPE, []]);
+  assert.equal(VAULT_EXPORT_NO_ENVELOPE, "No backup was made. The part your recovery words open is missing or damaged on this phone, and without it a backup couldn't bring this identity back with your words.");
+});
+
 test('VE4 an unknown failure is logged ONCE and by class and code only: exactly the tag, never the error object or its message', () => {
   class Coded extends Error { code = 'x-code'; }
   // The logged arguments are pinned EXACTLY. (JSON.stringify of an Error is "{}", so a text search cannot tell whether an error object was logged; the exact arguments can.)
@@ -51,6 +58,8 @@ test('VE5 THE DIALOG asks the helper once, reads no error text, and the old fall
   const once = (needle: string): void => assert.equal(c.split(needle).length - 1, 1, `exactly once in the dialog: ${needle}`);
   once("import { vaultExportFailureMessage } from './vault-export-copy';");
   once('setError(vaultExportFailureMessage(err));');
+  once('backup.vault || null');
+  assert.ok(!/\bloadVault\b/.test(c), 'the envelope in the file is the one exportAll read and judged');
   assert.ok(!/\.message\b/.test(c), 'the dialog must not read an error\'s own text');
   assert.ok(!c.includes('Vault export failed'), 'the old fallback must not return');
   assert.ok(!c.includes("didn't finish"), 'the sentence lives in the copy module only');

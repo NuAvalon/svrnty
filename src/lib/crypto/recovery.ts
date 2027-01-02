@@ -73,6 +73,8 @@ export interface PrivateKeyBundle {
    *  this file reads the owner's own name from here. Inside the encrypted bundle, never the plaintext outer. Absent on legacy files. */
   display_name?: string;
   display_email?: string;
+  /** S, the second half of the keys, base64 (vault-secret.ts). Here and nowhere else. Absent = the words alone make the keys. */
+  vault_secret?: string;
   mailbox_generation?: number;
   mailbox_counter?: number;
   /** PGP armored private key (ED25519) */

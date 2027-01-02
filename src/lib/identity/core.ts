@@ -3,7 +3,7 @@ import { mailboxPublicOf, type DeviceMailboxPublic } from './device-mailbox';
 import { createMessage, encrypt, readKey, decrypt, readMessage, readPrivateKey, decryptKey } from 'openpgp';
 import { newInstall } from './install';
 
-import { seedGenesis } from './seed-genesis';
+import { assertSignUpCanComeBack, seedGenesis } from './seed-genesis';
 import { deriveNextAuthorityCommitment } from './fingerprint';
 import { readFile } from 'fs/promises';
 import { ensurePrivateDir, writePrivateFile } from './private-files';
@@ -19,6 +19,9 @@ import {
   type KeyVault,
   type Shard,
 } from '@/lib/crypto/recovery';
+import { withKeysFrom, WORDS_AND_SECRET, type KeysFrom } from './keys-from';
+import { newVaultSecret } from '../crypto/vault-secret';
+import { isTwoHalfKeysLive } from '../claim-gates';
 
 interface IdentityOptions {
   storageDir?: string;
@@ -31,6 +34,8 @@ interface UserID {
 
 interface IdentityData {
   seed_derived?: true;
+  /** What the keys are made from; missing = the words alone (keys-from.ts). */
+  keys_from?: typeof WORDS_AND_SECRET;
   device_mailbox?: DeviceMailboxPublic;
   version: string;
   created_at: string;
@@ -97,6 +102,8 @@ export class SoverentityIdentity {
     shamirThreshold?: number;
     /** Legacy caller option, ignored for seed-derived identities. */
     shamirShares?: number;
+    /** The switch, handed in by tests. */
+    twoHalfKeys?: boolean;
   }): Promise<{
     identity: IdentityData;
     fingerprint: string;
@@ -108,9 +115,11 @@ export class SoverentityIdentity {
     vault: KeyVault;
   }> {
     await this.initialized;
+    let vaultSecret: Uint8Array | undefined;
     const masterSecret = generateMasterSecret();
     try {
-      const { publicKey, privateKey, passphrase, fingerprint, pq, keyBundle, first, firstKeys } = await seedGenesis(masterSecret);
+      if (options?.twoHalfKeys ?? isTwoHalfKeysLive()) vaultSecret = newVaultSecret();
+      const { publicKey, privateKey, passphrase, fingerprint, pq, keyBundle, first, firstKeys } = await seedGenesis(masterSecret, vaultSecret);
       // The typed name and email travel inside the encrypted bundle, so a restore from the words and the file gives them back.
       keyBundle.display_name = name;
       keyBundle.display_email = email;
@@ -119,6 +128,7 @@ export class SoverentityIdentity {
       const { vault, shards, seedPhrase } = await createKeyVault(
         keyBundle, threshold, totalShares, fingerprint, masterSecret, { createShards: false },
       );
+      if (vaultSecret) await assertSignUpCanComeBack(vault, masterSecret, vaultSecret, fingerprint);
       const identity: IdentityData = {
         seed_derived: true,
         version: '0.2.0',
@@ -152,7 +162,7 @@ export class SoverentityIdentity {
       await this.storeKey(fingerprint, { privateKey, passphrase });
       await writePrivateFile(join(this.storageDir, `${fingerprint}.pq.key`), JSON.stringify(pq));
       await this.storeVault(fingerprint, vault);
-      const receive = deriveDeviceMailboxKeypair(masterSecret, 0);
+      const receive = deriveDeviceMailboxKeypair(masterSecret, 0, vaultSecret);
       identity.device_mailbox = mailboxPublicOf(receive);
       const serialized = serializeMailboxKeypair(receive);
       receive.x25519Sec.fill(0);
@@ -161,10 +171,11 @@ export class SoverentityIdentity {
       await writePrivateFile(join(this.storageDir, `${fingerprint}.document`), JSON.stringify({
         v: 1, first: Buffer.from(first).toString('base64'), firstKeys: Buffer.from(firstKeys).toString('base64'),
       }));
-      await this.storeIdentity(fingerprint, identity);
+      await this.storeIdentity(fingerprint, identity, vaultSecret ? WORDS_AND_SECRET : 'words');
       return { identity, fingerprint, seedPhrase, shards, vault };
     } finally {
       masterSecret.fill(0);
+      vaultSecret?.fill(0);
     }
   }
 
@@ -312,9 +323,12 @@ async loadIdentityData(fingerprint: string): Promise<IdentityData> {
     }
   }
 
-  private async storeIdentity(fingerprint: string, identity: IdentityData): Promise<void> {
+  // The same rule as in the browser's store: the record that is here keeps its answer unless a sign-up decides (keys-from.ts).
+  private async storeIdentity(fingerprint: string, identity: IdentityData, decided?: KeysFrom): Promise<void> {
     const identityPath = join(this.storageDir, `${fingerprint}.json`);
-    await writePrivateFile(identityPath, JSON.stringify(identity, null, 2));
+    const text = await readFile(identityPath, 'utf8').catch((e: NodeJS.ErrnoException) => { if (e.code === 'ENOENT') return null; throw e; });
+    const here: IdentityData | null = text === null ? null : JSON.parse(text); // a file that doesn't parse stops the write: what it said about its keys isn't known
+    await writePrivateFile(identityPath, JSON.stringify(withKeysFrom(identity, here, decided), null, 2));
   }
 
   private async loadIdentity(fingerprint: string): Promise<IdentityData> {

@@ -453,7 +453,7 @@ test('P7 pin (the opt-outs are a closed list): the exact set of { plain: true } 
   assert.deepEqual(plain.sort(), [
     'txDelete:settings@establishOrVerifyContactManifest', // the contact-integrity flag, cleared (the one per-owner manifest step)
     'txDelete:settings@readDeliveryDefaultMigrating',     // the delivery-restored flag, cleared
-    'txPut:identities@storeIdentity',                     // the identities store
+    // storeIdentity isn't here any more: it reads and writes its row in one transaction of its own, like bumpIdentityCardVersion (contact-key-writers.test.ts W1b). It never compared the epoch.
     'txPut:settings@establishOrVerifyContactManifest',    // the contact-integrity flag
     'txPut:settings@flagKeyRecordRefused',                // the per-owner key flag, written as a key row is refused (the session may be locked then; a failure never stops the refusal)
     'txPut:settings@markDeliveryRestored',                // the delivery-restored flag

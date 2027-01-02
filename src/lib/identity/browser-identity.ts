@@ -3,7 +3,7 @@
 // Drop-in replacement for SoverentityIdentity (core.ts) without fs/homedir
 
 import { equalBytes } from '@noble/curves/utils.js';
-import { seedGenesis } from './seed-genesis';
+import { assertSignUpCanComeBack, seedGenesis } from './seed-genesis';
 import { deriveNextAuthorityCommitment } from './fingerprint';
 import {
   deserializeKeypairBundle,
@@ -45,6 +45,8 @@ import {
 // spine's empty-suppression-record init) synchronously in the mint flow — see identity-genesis-hooks.ts.
 import { runGenesisHooks } from './identity-genesis-hooks';
 import { mintMailboxAuth } from './mailbox-auth-mint';
+import { newVaultSecret } from '../crypto/vault-secret';
+import { isTwoHalfKeysLive } from '../claim-gates';
 import type { DeviceMailboxPublic } from './device-mailbox';
 import {
   encryptBackup,
@@ -52,6 +54,7 @@ import {
   isEncryptedSvrntyFile,
   type EncryptedSvrntyFile,
 } from '@/lib/crypto/encrypted-backup';
+import { WORDS_AND_SECRET } from './keys-from';
 
 interface UserID {
   name: string;
@@ -60,6 +63,8 @@ interface UserID {
 
 interface IdentityData {
   seed_derived?: true;
+  /** What the keys are made from; missing = the words alone (keys-from.ts). */
+  keys_from?: typeof WORDS_AND_SECRET;
   version: string;
   created_at: string;
   identity: {
@@ -114,7 +119,8 @@ export function wordMismatchMessage(positions: readonly number[]) {
   return `That doesn't match. Enter words ${numbers} again.`;
 }
 
-type GenesisOptions = { shamirThreshold?: number; shamirShares?: number };
+/** `twoHalfKeys`: the switch, handed in by tests. */
+type GenesisOptions = { shamirThreshold?: number; shamirShares?: number; twoHalfKeys?: boolean };
 type GenesisKeys = Pick<Awaited<ReturnType<typeof seedGenesis>>, 'privateKey' | 'passphrase' | 'pq'>;
 
 function confirmationPositions(length: number): readonly number[] {
@@ -136,6 +142,8 @@ export interface PendingIdentity {
   readonly identity: IdentityData;
   readonly positions: readonly number[];
   readonly masterSecret: Uint8Array;
+  /** The second half of the keys, when this sign-up makes them from both. Wiped with the words' secret. */
+  readonly vaultSecret?: Uint8Array;
   readonly keyBytes: Uint8Array;
   readonly shards: Shard[];
   readonly vault: KeyVault;
@@ -148,6 +156,7 @@ const preparedDocuments = new WeakMap<Uint8Array, FirstDocument>();
 
 function wipe(pending: PendingIdentity) {
   pending.masterSecret.fill(0);
+  pending.vaultSecret?.fill(0);
   pending.keyBytes.fill(0);
   preparedDocuments.delete(pending.keyBytes);
   pending.seedPhrase = '';
@@ -192,9 +201,11 @@ export class BrowserIdentity {
 
   async prepareIdentity({ name, email }: UserID, options?: GenesisOptions): Promise<PendingIdentity> {
     const activeAtStart = await getActiveFingerprint();
+    let vaultSecret: Uint8Array | undefined;
     const masterSecret = generateMasterSecret();
     try {
-      const { publicKey, privateKey, passphrase, fingerprint, pq, keyBundle, first, firstKeys } = await seedGenesis(masterSecret);
+      if (options?.twoHalfKeys ?? isTwoHalfKeysLive()) vaultSecret = newVaultSecret();
+      const { publicKey, privateKey, passphrase, fingerprint, pq, keyBundle, first, firstKeys } = await seedGenesis(masterSecret, vaultSecret);
       // The typed name and email travel inside the encrypted bundle, so a restore from the words and the file gives them back.
       keyBundle.display_name = name;
       keyBundle.display_email = email;
@@ -203,6 +214,7 @@ export class BrowserIdentity {
       const { vault, shards, seedPhrase } = await createKeyVault(
         keyBundle, threshold, totalShares, fingerprint, masterSecret, { createShards: false },
       );
+      if (vaultSecret) await assertSignUpCanComeBack(vault, masterSecret, vaultSecret, fingerprint);
       assertWordsComparable(seedPhrase.split(' '));
       const identity: IdentityData = {
         seed_derived: true,
@@ -240,11 +252,13 @@ export class BrowserIdentity {
       return {
         activeAtStart, saved: 'no',
         identity, fingerprint, seedPhrase, shards, vault, masterSecret, state: 'pending',
+        ...(vaultSecret ? { vaultSecret } : {}),
         positions,
         keyBytes,
       };
     } catch (error) {
       masterSecret.fill(0);
+      vaultSecret?.fill(0);
       throw error;
     }
   }
@@ -259,7 +273,7 @@ export class BrowserIdentity {
     checkWords(pending, typed);
     pending.state = 'committing';
     try {
-      const { identity, fingerprint, seedPhrase, shards, vault, masterSecret } = pending;
+      const { identity, fingerprint, seedPhrase, shards, vault, masterSecret, vaultSecret } = pending;
       const document = preparedDocuments.get(pending.keyBytes);
       if (!document) throw new Error('Missing prepared document');
       const { privateKey, passphrase, pq }: GenesisKeys = JSON.parse(new TextDecoder().decode(pending.keyBytes));
@@ -271,14 +285,17 @@ export class BrowserIdentity {
         // From the first write of this identity on, something of it may be on the device, also when that write
         // reports a failure. Only activation confirms a reload can open it.
         pending.saved = 'maybe';
+        // The mailbox root first: with both halves a missing one ends the sign-up, because nobody could make it later, and then no key lies here yet.
+        // Without the second half it is as before, a legacy mailbox.
+        const minted = await mintMailboxAuth(masterSecret, (rec) => storeMailboxAuthRoot(fingerprint, rec), vaultSecret);
+        if (vaultSecret && minted !== 'rooted') throw new Error('No mailbox root could be stored');
         await storeKey(fingerprint, privateKey, passphrase);
         await storePQKeys(fingerprint, pq);
-        await mintMailboxAuth(masterSecret, (rec) => storeMailboxAuthRoot(fingerprint, rec));
-        identity.device_mailbox = await initDeviceMailboxAtGenesis(fingerprint, masterSecret);
+        identity.device_mailbox = await initDeviceMailboxAtGenesis(fingerprint, masterSecret, vaultSecret);
         await storeVault(fingerprint, vault);
         await renewInstall(fingerprint);
         await storeOwnDocument(fingerprint, document);
-        await storeIdentity(fingerprint, identity);
+        await storeIdentity(fingerprint, identity, vaultSecret ? WORDS_AND_SECRET : 'words');
         await setActiveFingerprint(fingerprint);
         pending.saved = 'open';
         await runGenesisHooks(fingerprint);

@@ -1,11 +1,33 @@
 // Shared by both sign-up adapters and seed-only recovery. The caller owns and
-// wipes masterSecret. Only the operational keys go into the encrypted bundle.
+// wipes masterSecret and the vault secret. Only the operational keys go into the encrypted bundle.
 import { serializeKeypairBundle } from '../crypto/pq';
-import type { PrivateKeyBundle } from '../crypto/recovery';
+import { decryptVault, type KeyVault, type PrivateKeyBundle } from '../crypto/recovery';
+import { equalBytes } from '@noble/curves/utils.js';
+import { vaultSecretField, vaultSecretOf } from '../crypto/vault-secret';
 import { deriveIdentityKeyMaterial, encodeSeedDocument, openPgpIdentityKeyFromRaw } from './seed-keys';
 
-export async function seedGenesis(masterSecret: Uint8Array) {
-  const material = deriveIdentityKeyMaterial(masterSecret, 0);
+/**
+ * Both sign-ups ask this before their first write: the envelope just made, opened with the words' secret, gives back this very second secret, and the two
+ * make this fingerprint. It is the last moment at which somebody has both; with a wrong one in the envelope the words could never bring the identity back.
+ */
+export async function assertSignUpCanComeBack(vault: KeyVault, masterSecret: Uint8Array, vaultSecret: Uint8Array, fingerprint: string): Promise<void> {
+  const back = vaultSecretOf(await decryptVault(vault, masterSecret));
+  try {
+    if (!back || !equalBytes(back, vaultSecret)) throw new Error('The recovery envelope does not hold the second secret of this identity');
+    const again = deriveIdentityKeyMaterial(masterSecret, 0, back);
+    again.sign.secret.fill(0);
+    again.enc.secret.fill(0);
+    again.kem.secretKey.fill(0);
+    again.sig.secretKey.fill(0);
+    if (again.fingerprint !== fingerprint) throw new Error('The words and the second secret do not make this identity');
+  } finally {
+    back?.fill(0);
+  }
+}
+
+/** With a vault secret the keys need both, and the bundle carries it. The person's document keeps its id: only its everyday keys are these ones. */
+export async function seedGenesis(masterSecret: Uint8Array, vaultSecret?: Uint8Array) {
+  const material = deriveIdentityKeyMaterial(masterSecret, 0, vaultSecret);
   try {
     const { first, firstKeys } = encodeSeedDocument(masterSecret, material);
     const passphrase = btoa(String.fromCharCode(...crypto.getRandomValues(new Uint8Array(32))));
@@ -27,6 +49,7 @@ export async function seedGenesis(masterSecret: Uint8Array) {
       durable_epoch: 0,
       durable_fingerprint: fingerprint,
       seed_derived: true,
+      ...(vaultSecret ? { vault_secret: vaultSecretField(vaultSecret) } : {}),
       mailbox_generation: 0,
       mailbox_counter: 0,
     };

@@ -573,7 +573,7 @@ test('confirm words: check before session, then exactly one ordered commit', asy
   await assert.rejects(browser.commitIdentity(p, right, password), /no longer pending/);
   await committing;
   assertWiped(p);
-  const order = ['key_encryption_salt', 'keys', 'pq_keys', 'mailbox_auth', 'device_mailbox', 'vaults',
+  const order = ['key_encryption_salt', 'mailbox_auth', 'keys', 'pq_keys', 'device_mailbox', 'vaults',
     'install', 'identities', 'active_fingerprint', 'hook', 'visibility_default'];
   assert.deepEqual(writes.filter(w => order.includes(w)), order);
   assert.equal(await browser.getActiveFingerprint(), p.fingerprint);

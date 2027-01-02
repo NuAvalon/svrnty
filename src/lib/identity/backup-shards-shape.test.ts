@@ -27,7 +27,7 @@ const code = (rel: string): string => read(rel).replace(/\/\*[\s\S]*?\*\//g, '')
 
 const FP = 'fp';
 // the exact source of the report decision in importAll (comments stripped), so the behaviour test below runs the REAL text
-const DECIDE = 'let shardsDropped = false;\n  if (backup.shards && !shardsUsable) {\n    try { shardsDropped = (await loadShards(fingerprint)) === null; } catch { shardsDropped = true; }\n  }';
+const DECIDE = 'let shardsDropped = false;\n  if (backup.shards && !shardsComeIn) {\n    try { shardsDropped = (await loadShards(fingerprint)) === null; } catch { shardsDropped = true; }\n  }';
 // a record as the app stores it, with n pieces that each carry `pieceThreshold`
 const piece = (i: number, threshold: unknown = 3): Record<string, unknown> => ({ index: i + 1, data: 'AAAA', identity_fingerprint: FP, threshold });
 const record = (o: { threshold?: unknown; total?: unknown; n?: number; pieceThreshold?: unknown } = {}): Record<string, unknown> => {
@@ -87,10 +87,10 @@ test('BS2 a real set, a set with custody fields, a piece naming no identity, the
 
 test('BS3 the screen\'s sentence is the copy owner\'s words byte for byte, is no remedy to give new pieces, and the screen shows it from the report', () => {
   const s = RESTORE_MESSAGES.piecesRecordNotRestored;
-  assert.equal(s, "Your identity was restored, but this backup's record of your recovery pieces was damaged and wasn't restored. This device doesn't know who holds your pieces. If you have another copy of the backup, restoring it may bring that record back.");
-  assert.equal(s.length, 238);
+  assert.equal(s, "Your identity was restored, but this backup's record of your recovery pieces couldn't be used on this device and wasn't restored. This device doesn't know who holds your pieces. If you have another copy of the backup, restoring it may bring that record back.");
+  assert.equal(s.length, 258);
   assert.ok(/^[\x20-\x7e]+$/.test(s), 'plain ASCII');
-  assert.equal(createHash('sha256').update(s).digest('hex').slice(0, 16), '45b8d615a71822d2', 'the frozen hash');
+  assert.equal(createHash('sha256').update(s).digest('hex').slice(0, 16), '14d8242b43ae47a6', 'the frozen hash');
   assert.ok(!/give (out )?(a )?new|new (set of )?pieces|rotate/i.test(s), 'no remedy: a new set from the same key does not cancel the old one');
   const f = code('../../components/SoverentityFrontend.tsx');
   assert.equal(f.split('if (report.shardsDropped) parts.push(RESTORE_MESSAGES.piecesRecordNotRestored);').length - 1, 1, 'the restore note adds it, once');
@@ -113,12 +113,12 @@ test('BS5 THE POLICY AND THE ORDER: judged after the identity binding and before
   const plain = s.slice(a, b);
   const withPw = s.slice(b, end);
   assert.equal(s.split('backupShardsProblem(').length - 1, 1, 'exactly one call site');
-  const judge = 'const shardsUsable = !backup.shards || (!backup.identity.seed_derived && backup.vault?.shamir?.threshold !== 0 && backupShardsProblem(backup.shards, fingerprint) === null);';
+  const judge = 'const shardsUsable = !backup.shards || (!madeFromWords(backup.identity) && !(await rowHereFromWords(fingerprint)) && backup.vault?.shamir?.threshold !== 0 && backupShardsProblem(backup.shards, fingerprint) === null);';
   assert.equal(plain.split(judge).length - 1, 1, 'importAll judges the record once, against the bound fingerprint');
   const bind = 'await assertPlaintextBackupIdentityBinds(backup);';
   assert.ok(plain.indexOf(bind) >= 0 && plain.indexOf(bind) < plain.indexOf(judge), 'after the identity binding');
   assert.ok(plain.indexOf(judge) < plain.indexOf('await storeIdentity('), 'before the first write');
-  assert.ok(plain.includes('if (backup.shards && shardsUsable) {\n    await storeShards(fingerprint, backup.shards);'), 'stored only when usable');
+  assert.ok(plain.includes('const shardsComeIn = shardsUsable && (!envelopeHere || envelopeHere.master_secret_hash === backup.vault?.master_secret_hash);\n  if (backup.shards && shardsComeIn) {\n    await storeShards(fingerprint, backup.shards);'), 'stored only when usable');
   // the report (Flint's MUST, row 266a): set only when a record was left out AND the device ends up with none of its own
   assert.equal(plain.split(DECIDE).length - 1, 1, 'the flag is decided once, from what the device holds');
   assert.ok(plain.indexOf(DECIDE) > plain.indexOf('await storeShards(') && plain.indexOf(DECIDE) > plain.indexOf('await importPlaintextContacts(') && plain.indexOf(DECIDE) > plain.indexOf('await setActiveFingerprint('), 'read after every write');
@@ -135,8 +135,8 @@ test('BS7 the report decision, run as written: reported only when the device hol
   const start = plain.indexOf(DECIDE);
   assert.ok(start > 0, 'the decision is in importAll as pinned');
   // the real text, with only the names it reads in scope: any write it tried (storeShards, txPut, ...) would be a ReferenceError
-  const run = new Function('backup', 'shardsUsable', 'fingerprint', 'loadShards', `return (async () => { ${DECIDE}\n return shardsDropped; })();`) as
-    (backup: { shards?: unknown }, shardsUsable: boolean, fingerprint: string, loadShards: (fp: string) => Promise<unknown>) => Promise<boolean>;
+  const run = new Function('backup', 'shardsComeIn', 'fingerprint', 'loadShards', `return (async () => { ${DECIDE}\n return shardsDropped; })();`) as
+    (backup: { shards?: unknown }, shardsComeIn: boolean, fingerprint: string, loadShards: (fp: string) => Promise<unknown>) => Promise<boolean>;
   const good = { threshold: 3, total: 5, shards: [] };
   const calls: string[] = [];
   const holds = (v: unknown) => async (fp: string) => { calls.push(fp); return v; };

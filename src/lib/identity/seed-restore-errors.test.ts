@@ -59,6 +59,10 @@ test('X2 each real thrower carries its code: wrong and malformed recovery codes,
   assert.equal(codeOf(() => extractRecoveryVault(ab(garbage))), 'vault-recovery-unreadable', 'the recovery vault is not JSON');
   const wrongShape = new Uint8Array([...packed.slice(0, rs), ...new TextEncoder().encode('{"a":1}')]);
   assert.equal(codeOf(() => extractRecoveryVault(ab(wrongShape))), 'vault-recovery-unreadable', 'the recovery vault is JSON of the wrong shape');
+  const { auth_tag: _, ...noTag } = keyVault as unknown as Record<string, unknown>;
+  assert.equal(typeof _, 'string', 'control: a real one has the tag');
+  const untagged = new Uint8Array([...packed.slice(0, rs), ...new TextEncoder().encode(JSON.stringify(noTag))]);
+  assert.equal(codeOf(() => extractRecoveryVault(ab(untagged))), 'vault-recovery-unreadable', 'without its tag nothing opens it: said before the words are tried');
 });
 
 test('X3 the file-pick throwers carry codes: a header that does not parse, not a vault, a legacy v2 file, a v3 file with no recovery vault', () => {
