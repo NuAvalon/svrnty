@@ -3,6 +3,13 @@ import path from 'node:path';
 import type { NextConfig } from 'next';
 
 const nextConfig: NextConfig = {
+  // Every /api/ answer is private or live (the mailbox check, contacts, signals, the satellite's answers): the browser's own disk cache must not keep it either, refused answers included.
+  // Set here, in one place. A header set here REPLACES the route's own Cache-Control, so a route that sends its own value would need a rule of its own AFTER this one. None does today.
+  async headers() {
+    return [
+      { source: '/api/:path*', headers: [{ key: 'Cache-Control', value: 'no-store' }] },
+    ];
+  },
   eslint: {
     ignoreDuringBuilds: true,
   },
