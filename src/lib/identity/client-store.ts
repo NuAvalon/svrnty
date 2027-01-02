@@ -12281,7 +12281,7 @@ export function createCarrierKeyPorts(ownerFingerprint: string): CarrierKeyDeps 
 }
 
 // ── the one-time move of an owner's rows from the shared index key to the owner's own ─────────────────────
-// Per owner, at unlock, once: M0 durable ids from the contacts, the suppression record's persons and the removed list; M1 every new value computed
+// Per owner, at unlock, once: M0 durable ids from the contacts (the id each is filed under and the one its keys give), the suppression record's persons and the removed list; M1 every new value computed
 // OUTSIDE any transaction (WebCrypto awaits would auto-commit one); M2 ONE readwrite transaction over [contacts, settings], taken only under the book
 // lock EXCLUSIVE + ifAvailable (S12; no lock manager = no migration, S13), that re-reads the owner's whole KEY SET and every row M1 read and commits
 // only if all are unchanged (S8), then writes every new value, deletes every old beacon row, re-keys the confirmed map (S14) and writes the marker.
@@ -12451,6 +12451,7 @@ async function planIndexMigration(owner: string): Promise<IndexMigrationPlan | {
   const contactIds: string[] = [];
   const contactPuts: Array<Record<string, unknown>> = [];
   const bookIds: string[] = [];
+  const keyIds: string[] = [];
   let skipped = 0;
   for (const raw of rawContacts) {
     const id = String(raw.id);
@@ -12466,11 +12467,14 @@ async function planIndexMigration(owner: string): Promise<IndexMigrationPlan | {
     catch { skipped++; continue; } // M5: a contact that won't open is skipped, never deleted, and counted (a lost contact)
     const fp = String((rec as { fingerprint?: unknown }).fingerprint ?? '').trim();
     if (DURABLE.test(fp.toLowerCase())) bookIds.push(fp.toLowerCase());
+    // A stop is set on the id the contact's KEYS give, also when the row is filed with colons, under a prefix or under another id. After an Unblock only the stop is left, so this is the one place that
+    // still knows whose it is. These ids name old rows and nothing else: bookIds stays what the book is filed under, because in latchTargets being in the book counts AGAINST the removed list.
+    for (const id of await personIdsOfRow(rec)) keyIds.push(id);
     if (raw.fingerprint === undefined) continue; // keyless: no index
     if (!fp) { skipped++; continue; }
     contactPuts.push({ ...withoutForeignIdentityFields(raw), fingerprint: await blindFingerprint(newKey, fp) }); // an ENVELOPE-INDEX write: version and manifest untouched (S5)
   }
-  const durable = new Set<string>(bookIds);
+  const durable = new Set<string>([...bookIds, ...keyIds]);
   if (persons.state === 'ok') for (const p of persons.value.persons) if (DURABLE.test(String(p).toLowerCase())) durable.add(String(p).toLowerCase());
   if (removed.state === 'ok') for (const r of removed.value) if (DURABLE.test(String(r).toLowerCase())) durable.add(String(r).toLowerCase());
   const oldToDurable = new Map<string, string>();
