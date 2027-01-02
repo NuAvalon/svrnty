@@ -192,6 +192,10 @@ export const STORED_THINGS: readonly StoredThing[] = TABLE;
 /** The names of the entries marked `held`, as a type: whoever walks them has to have a line for each, or the code doesn't compile. */
 export type HeldName = Extract<(typeof TABLE)[number], { readonly held: string }>['name'];
 export type HeldThing = StoredThing & { readonly held: 'member' | 'row-local' };
+/** The names of the entries whose rows are sealed under the unlock password. */
+export type SealedName = Extract<(typeof TABLE)[number], { readonly lost: string }>['name'];
+/** The entries that are sealed too, and are written new from other rows. */
+export type MadeAgainName = Extract<(typeof TABLE)[number], { readonly special: 'made-again' }>['name'];
 
 /** The entries a stored row belongs to, by its object store and its key (a settings row) or its store alone. Exactly one, or something is missing in the table. */
 export function entriesOfRow(store: string, key: string): StoredThing[] {

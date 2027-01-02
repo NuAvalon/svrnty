@@ -188,6 +188,14 @@ test('R1-b PIN: nothing in the app WRITES the owner-bound form in this release',
   for (const u of uses) assert.doesNotMatch(u, /enc_version:\s*OWNER_KIT_ENC_VERSION|subtle\.encrypt/, u);
   // CALLS are counted, not files: a writer beside the opener, in the same file and with the version in a constant of its own, is one more call.
   const all = files.map((p) => readFileSync(p, 'utf8')).join('\n');
-  assert.equal(all.split('buildOwnerKitAAD(').length - 1, 2, 'the AAD builder: its declaration and ONE call, the opener');
+  const calls = Object.fromEntries(files.map((p) => [p.split('/').pop(), readFileSync(p, 'utf8').split('buildOwnerKitAAD(').length - 1]).filter(([, n]) => n));
+  assert.deepEqual(calls, { 'contact-crypto.ts': 2, 'reseal-plan.ts': 1 }, 'the AAD builder: its declaration and ONE call, the opener; and the plan of a new password');
+  // The plan of a new password seals a row again in the form the row HAS. It never raises one: both of its calls hand in the row's own version, and nothing in it writes a version
+  // (reseal-plan.test.ts P1: a row of each form comes out in its own). A row in this form is only there when a later release wrote it.
+  const plan = readFileSync(files.find((p) => p.endsWith('/reseal-plan.ts'))!, 'utf8');
+  assert.match(plan, /const aadOfKeyRow = \(store: string, owner: string, version: unknown\) => \(version === OWNER_KIT_ENC_VERSION \? \{ additionalData: buildOwnerKitAAD\(/);
+  assert.deepEqual([...plan.matchAll(/aadOfKeyRow\(([^()]*)\)/g)].map((m) => m[1]), ['store, owner, v', 'r.store, owner, r.row.enc_version']);
+  assert.match(plan, /const v = r\.enc_version;/);
+  assert.doesNotMatch(plan, /enc_version:\s*(?:[0-9]|[A-Z])/, 'it writes no version of its own');
   assert.equal(all.split('OWNER_KIT_AAD_DOMAIN').length - 1, 2, 'its domain: the declaration and the builder, so no second builder');
 });
