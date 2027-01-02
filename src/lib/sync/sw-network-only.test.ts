@@ -4,7 +4,7 @@
 // Run: node --import tsx --test src/lib/sync/sw-network-only.test.ts
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { readFileSync, readdirSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 
 const SRC = readFileSync(join(process.cwd(), 'public/sw.js'), 'utf8');
@@ -198,4 +198,27 @@ test('N8 Cache-Control: no-store is set on every /api/ answer in ONE place, next
   assert.equal(api[0].missing, undefined, 'no condition narrows it');
   const mw = readFileSync(join(process.cwd(), 'middleware.ts'), 'utf8');
   assert.doesNotMatch(mw, /no-store/, 'middleware does not set it (it never sees api/relay)');
+});
+
+test('N9 a route that sends its own Cache-Control keeps it: a header from next.config REPLACES the route\'s, so each such route has its own rule with the same value AFTER the /api/ rule (the live stream\'s no-transform keeps it uncompressed)', async () => {
+  const { default: config } = await import('../../../next.config');
+  const rules = await config.headers!();
+  const apiAt = rules.findIndex((r) => r.source === '/api/:path*');
+  const own: Array<[string, string]> = [];
+  const walk = (dir: string) => {
+    for (const n of readdirSync(dir)) {
+      const p = join(dir, n);
+      if (statSync(p).isDirectory()) walk(p);
+      else if (n === 'route.ts') for (const m of readFileSync(p, 'utf8').matchAll(/'Cache-Control':\s*'([^']+)'/g)) own.push([p.slice(process.cwd().length).replace(/\/route\.ts$/, '').replace(/^\/app/, '').replace(/\[([^\]]+)\]/g, ':$1'), m[1]]);
+    }
+  };
+  walk(join(process.cwd(), 'app/api'));
+  assert.ok(own.some(([path]) => path === '/api/relay/live'), 'the scan finds the live route\'s own header (control)');
+  for (const [path, value] of own) {
+    const at = rules.map((r, i) => [r, i] as const).filter(([r]) => r.source === path).map(([, i]) => i);
+    assert.equal(at.length, 1, `${path} sends its own Cache-Control (${value}), so it has exactly one rule of its own`);
+    assert.ok(at[0] > apiAt, `${path}'s rule comes AFTER the /api/ rule, so it wins`);
+    assert.deepEqual(rules[at[0]].headers.filter((h) => h.key.toLowerCase() === 'cache-control').map((h) => h.value), [value], `${path} keeps its own value`);
+  }
+  for (const r of rules) if (r.source !== '/api/:path*' && !own.some(([path]) => path === r.source)) assert.fail(`a rule for ${r.source} that no route's own header asks for`);
 });

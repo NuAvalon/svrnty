@@ -14,8 +14,13 @@ const nextConfig: NextConfig = {
   },
   // Every /api/ answer is private or live (the mailbox check, contacts, signals, the satellite's answers): the browser's own disk cache must not keep it either, refused answers included.
   // Set here, in one place: middleware.ts can't, its matcher leaves api/relay out for the body cap.
+  // A header set here REPLACES the route's own Cache-Control, so a route that sends its own value gets a rule of its own AFTER the /api/ one (for one key the later rule wins):
+  // the live stream needs no-transform, or it is compressed and its messages can be told apart by size.
   async headers() {
-    return [{ source: '/api/:path*', headers: [{ key: 'Cache-Control', value: 'no-store' }] }];
+    return [
+      { source: '/api/:path*', headers: [{ key: 'Cache-Control', value: 'no-store' }] },
+      { source: '/api/relay/live', headers: [{ key: 'Cache-Control', value: 'no-store, no-transform' }] },
+    ];
   },
   eslint: {
     ignoreDuringBuilds: true,
