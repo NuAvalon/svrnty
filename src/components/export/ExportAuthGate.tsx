@@ -4,7 +4,7 @@
 // Re-enter unlock passphrase before private-key / vault / sensitive export.
 // Crypto: verifyUnlockPassphrase → the store's checkPassphraseFor + loadKey only; what is typed here never becomes the live key.
 
-import React, { useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   Dialog,
   DialogContent,
@@ -51,6 +51,9 @@ export function ExportAuthGate({
   // 377f: the key record is plaintext (legacy-only): no passphrase here can be checked, so the set step comes first. Its two entries are the re-entry this gate asks for.
   const [needsSetStep, setNeedsSetStep] = useState(false);
   const [setStepOpen, setSetStepOpen] = useState(false);
+  // Which question an answer belongs to. Closing it, by this dialog or by the parent, moves the number on: a pass that arrives later opens nothing, now or at the next opening.
+  const asked = useRef(0);
+  const [setStepAsked, setSetStepAsked] = useState(0);
 
   const reset = () => {
     setPassphrase('');
@@ -61,36 +64,46 @@ export function ExportAuthGate({
     setSetStepOpen(false);
   };
 
+  // The parent keeps this dialog mounted, so a close by the parent has to clear it as well: the typed passphrase, and the "Checking…" that a late answer no longer ends.
+  useEffect(() => () => { asked.current += 1; reset(); }, [open, fingerprint]);
+
   const handleClose = () => {
+    asked.current += 1;
     reset();
     onClose();
   };
 
   const handleConfirm = async () => {
     if (!fingerprint) return;
+    const mine = asked.current;
+    const late = () => asked.current !== mine;
     setLoading(true);
     setError(null);
     try {
       const result = await verifyUnlockPassphrase(fingerprint, passphrase);
       if (result === 'ok' || result === 'skipped-plaintext') {
+        if (late()) return;
+        asked.current += 1; // one question, one pass: a second check that is still running comes too late
         reset();
         onAuthenticated();
         return;
       }
       if (result === 'needs-passphrase') {
-        setPassphrase('');
-        setNeedsSetStep(true);
+        if (!late()) {
+          setPassphrase('');
+          setNeedsSetStep(true);
+        }
         onSessionLocked?.();
         return;
       }
-      setError(exportUnlockErrorLine(result));
+      if (!late()) setError(exportUnlockErrorLine(result));
       onSessionLocked?.();
     } catch {
-      setError('Could not verify unlock passphrase.');
+      if (!late()) setError('Could not verify unlock passphrase.');
       lockSession();
       onSessionLocked?.();
     } finally {
-      setLoading(false);
+      if (!late()) setLoading(false);
     }
   };
 
@@ -136,12 +149,12 @@ export function ExportAuthGate({
             {!setStepOpen ? (
               <>
                 <p className="text-sm" style={{ color: E.text, marginBottom: 8 }}>{LEGACY_DEVICE_COPY.exportNeedsPassphrase}</p>
-                <Button type="button" variant="outline" onClick={() => setSetStepOpen(true)}>{LEGACY_DEVICE_COPY.openSetStep}</Button>
+                <Button type="button" variant="outline" onClick={() => { setSetStepAsked(asked.current); setSetStepOpen(true); }}>{LEGACY_DEVICE_COPY.openSetStep}</Button>
               </>
             ) : (
               <LegacyDeviceSetStep
                 fingerprint={fingerprint}
-                onDone={(r) => { if (r.open) { reset(); onAuthenticated(); } else { setNeedsSetStep(false); setSetStepOpen(false); onSessionLocked?.(); } }}
+                onDone={(r) => { if (r.open) { if (asked.current !== setStepAsked) return; asked.current += 1; reset(); onAuthenticated(); } else { setNeedsSetStep(false); setSetStepOpen(false); onSessionLocked?.(); } }}
                 onRecheck={(notice) => { setNeedsSetStep(false); setSetStepOpen(false); if (notice) setError(notice); }}
               />
             )}

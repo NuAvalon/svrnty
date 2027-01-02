@@ -128,5 +128,6 @@ test('S6 (copy term T1) after the set step, the waiting action runs ONLY while t
   const j = code(read('src/components/JoinerCeremony.tsx'));
   assert.match(j, /onDone=\{\(r\) => \{ setLegacyOnly\(false\); setSetStepOpen\(false\); if \(r\.open\) onDone\(\);/, 'joiner: add / keep only when open');
   const g = code(read('src/components/export/ExportAuthGate.tsx'));
-  assert.match(g, /onDone=\{\(r\) => \{ if \(r\.open\) \{ reset\(\); onAuthenticated\(\); \} else \{/, 'export: authenticated only when open');
+  assert.match(g, /onDone=\{\(r\) => \{ if \(r\.open\) \{ if \(asked\.current !== setStepAsked\) return; asked\.current \+= 1; reset\(\); onAuthenticated\(\); \} else \{/, 'export: authenticated only when open, and only for the question that is still asked');
+  assert.match(g, /if \(late\(\)\) return;\s*asked\.current \+= 1;\s*reset\(\);\s*onAuthenticated\(\);/, 'export: one question, one pass');
 });
