@@ -6,6 +6,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { createHash } from 'node:crypto';
+import { STORED_THINGS } from './sealed-stores';
 import {
   restoreDomainDecision, restoreDomainPartial, RestoreDomainRefused, isRestoreDomainRefusal, restoreDomainRefusalMessage, RESTORE_DOMAIN_CODE, keyRecordOpens, type RestoreDomainFacts,
 } from './restore-domain';
@@ -245,9 +246,10 @@ test('the store helper computes facts without writing and fails closed', () => {
   const set = fnBody(s, 'async function readHeldSet(');
   // The held set is the ONE definition of what a device holds: the six key stores, the contact rows by owner, the sealed records and the beacon rows (owner-sealed-settings.test.ts holds the last two).
   assert.match(s, /const OWNER_KEY_STORES = \['keys', 'pq_keys', 'vaults', 'shards', 'device_mailbox', 'mailbox_auth'\];/, 'the six key stores');
-  assert.match(set, /for \(const store of OWNER_KEY_STORES\)/, 'the held set looks in every key store');
-  assert.match(set, /txGetByIndex<any>\('contacts', 'owner', fingerprint\)/, 'contact rows count as holding the owner');
-  assert.doesNotMatch(set, /txPut|txDelete|initSessionKey|deriveSessionKey/, 'the held set only reads');
+  for (const n of ['keys', 'pq_keys', 'vaults', 'shards', 'device_mailbox', 'mailbox_auth', 'contacts']) assert.equal(STORED_THINGS.find((t) => t.name === n)?.held, 'member', `${n}: the held set looks there`);
+  const rows = fnBody(s, 'async function storedRowsOf(');
+  assert.match(rows, /txGetByIndex<RowAsStored>\('contacts', 'owner', fingerprint\)/, 'contact rows count as holding the owner');
+  assert.doesNotMatch(set + rows + fnBody(s, 'function heldRecordOf('), /txPut|txDelete|initSessionKey|deriveSessionKey/, 'the held set only reads');
   assert.match(heldFn, /\(await readHeldSet\(fingerprint\)\)\.some\(\(r\) => r\.form !== 'legacy' && r\.rowLocal !== true\)/, 'holding = the held set has a member that is not legacy (a legacy-only device is not held)');
   assert.doesNotMatch(heldFn, /txPut|txDelete|decrypt|\.open\(/, 'presence only: no writes, no decryption');
   const opens = fnBody(s, 'export async function sessionOpensOwner');
@@ -265,7 +267,7 @@ test('the store helper computes facts without writing and fails closed', () => {
   const loop = fnBody(s, 'async function openHeldRecords(');
   assert.match(every, /return \(await openHeldRecords\(fingerprint, keyPerSalt\(passphrase\)\)\)\.every;/, 'the passphrase check opens the SAME held set');
   assert.match(fnBody(s, 'function keyPerSalt('), /deriveSessionKey\(passphrase, fromBase64\(salt\)\)/, 'with a key derived from the passphrase, per salt');
-  assert.match(set, /open: \(key\) => ownerRowOpens\(store, fingerprint, record, key\)/, 'a key record opens through the one row opener: keyRecordOpens, or the owner-bound reader for a recovery kit');
+  assert.match(fnBody(s, 'function heldRecordOf('), /open: \(k\) => ownerRowOpens\(store, fingerprint, row, k\), attempt: \(k\) => tryOwnerRow\(store, fingerprint, row, k\)/, 'a key record opens through the one row opener: keyRecordOpens, or the owner-bound reader for a recovery kit');
   assert.match(loop, /if \(!\(await opens\(rec\)\)\) \{[\s\S]{0,120}return \{ every: false,/, 'one record that does not open fails the whole check');
   assert.match(loop, /return \{ every: opened > 0,/, 'at least one encrypted record must exist');
   assert.doesNotMatch(every + loop, /txPut|txDelete|initSessionKey/);

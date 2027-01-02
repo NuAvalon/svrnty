@@ -10,6 +10,8 @@ import { withCardVersionLock, type LockManagerLike } from './card-version-lock';
 import { ownerIsCanonical, publicsBindTo, classicalSecretMatches, pqSecretsMatch, pqPublicsOfBundle, type ClassicalMaterial, type KeyBindRefusal, type PqPublicsB64 } from './key-bind';
 import { canonicalPersonId } from '../trust/person-id';
 import { restoreWritesVerdict, tagRestoreWrites, type OwnerSnapshot } from './restore-writes';
+import { STORED_THINGS, type HeldName, type HeldThing, type StoredThing } from './sealed-stores';
+import { heldInOrder, snapshotPlaces, StoredThingsMismatch } from './sealed-walk';
 import { canonicalAuthorityPin } from './authority-pin';
 import { DEVICE_PASSWORD_MIN } from './device-password';
 import { KeyFileDoesNotMatch, KeyFileDeviceRowDoesNotMatch, RestoreFormatUnrecognized } from './restore-errors';
@@ -5779,7 +5781,7 @@ const FILE_KEY_RECORD_ID = 'backup:file-key'; // reserved AAD id (contacts use r
 function fileKeySettingKey(ownerFingerprint: string): string {
   return `file_key:${ownerFingerprint}`;
 }
-export const OWNER_SEALED_SETTINGS: ReadonlyArray<{ name: string; recordId: string; settingKey: (ownerFingerprint: string) => string }> = [
+export const OWNER_SEALED_SETTINGS = [
   { name: 'install', recordId: INSTALL_RECORD_ID, settingKey: installSettingKey },
   { name: 'suppression', recordId: SUPPRESSION_RECORD_ID, settingKey: suppressionSettingKey },
   { name: 'held-affirms', recordId: HELD_AFFIRMS_RECORD_ID, settingKey: heldAffirmsSettingKey },
@@ -5812,7 +5814,7 @@ export const OWNER_SEALED_SETTINGS: ReadonlyArray<{ name: string; recordId: stri
   { name: 'identity-hold-index', recordId: IDENTITY_HOLD_INDEX_RECORD_ID, settingKey: identityHoldIndexSettingKey },
   { name: 'open-invites', recordId: OPEN_INVITES_RECORD_ID, settingKey: openInvitesSettingKey },
   { name: 'file-key', recordId: FILE_KEY_RECORD_ID, settingKey: fileKeySettingKey },
-];
+] as const satisfies ReadonlyArray<{ name: string; recordId: string; settingKey: (ownerFingerprint: string) => string }>;
 
 const parseFileKey = (x: unknown): string | null => (typeof x === 'string' && /^[0-9a-f]{64}$/.test(x) ? x : null);
 
@@ -6571,7 +6573,8 @@ export type PassphraseCheck = 'ok' | 'wrong' | 'fault' | 'unreadable' | 'unreada
 
 /** One sealed record under one key: it opened, its integrity check refused the key ('wrong', WebCrypto's OperationError), or it could not be tried ('fault'). */
 async function tryRecord(attempt: () => Promise<unknown>): Promise<'ok' | 'wrong' | 'fault'> {
-  try { await attempt(); return 'ok'; } catch (e) { return (e as { name?: unknown } | null)?.name === 'OperationError' ? 'wrong' : 'fault'; }
+  // An opener that answers `false` instead of throwing hasn't opened anything. It doesn't say why, so that is 'fault': never 'ok', and never "wrong password".
+  try { return (await attempt()) === false ? 'fault' : 'ok'; } catch (e) { return (e as { name?: unknown } | null)?.name === 'OperationError' ? 'wrong' : 'fault'; }
 }
 
 /**
@@ -6673,82 +6676,118 @@ function sealedPayloadForm(p: { iv?: unknown; ciphertext?: unknown; enc_version?
   return p.enc_version === undefined || p.enc_version === CONTACT_ENC_VERSION ? 'encrypted' : 'malformed';
 }
 
+/** How one entry's rows are opened. `aad`: what the seal of a row names, null for a row that isn't in the shape this app writes. `json`: the value is JSON text, not an object. */
+type HeldHow =
+  | { opens: 'key-row'; identityKey?: true }
+  | { opens: 'contact-row' }
+  | { opens: 'payload'; kind: 'sealed' | 'beacon' | 'hold' | 'gate-document'; json: boolean; aad: (fingerprint: string, key: string) => string | null };
+
+/**
+ * HOW each entry of the table marked `held` is opened (the table: sealed-stores.ts), and in WHICH ORDER. The order is part of it: checkPassphraseFor answers with the reason of the first
+ * record that fails. What a seal names stays in this file; the table only says which rows there are. A held entry without a line here doesn't compile, and heldInOrder throws.
+ * Contacts and every sealed settings record are under the session key (the settings salt), not under a record's own salt. Key rows under B beside a contact or a sealed record
+ * (a blocklist, the receipts default, ...) under A is the two-passphrase state, and a restore that wrote more rows there would read as "stopped partway" on every re-run, or leave a
+ * record unreadable for good.
+ */
+const HELD_LINES = [
+  { name: 'keys', opens: 'key-row', identityKey: true },
+  { name: 'pq_keys', opens: 'key-row' },
+  { name: 'vaults', opens: 'key-row' },
+  { name: 'shards', opens: 'key-row' },
+  { name: 'device_mailbox', opens: 'key-row' },
+  { name: 'mailbox_auth', opens: 'key-row' },
+  { name: 'contacts', opens: 'contact-row' },
+  ...OWNER_SEALED_SETTINGS.map((s) => ({ name: s.name, opens: 'payload' as const, kind: 'sealed' as const, json: false, aad: () => s.recordId })),
+  // A meeting's waiting answers: one row per invite mailbox, and the mailbox in the settings key is also what the seal names. Each counts, or a restore under another passphrase would
+  // leave an answer it can't open that a later event could mistake for absent.
+  { name: 'meet-answer-rows', opens: 'payload', kind: 'sealed', json: false, aad: (fp, key) => { const box = meetAnswerBoxFromSettingKey(fp, key); return box === null ? null : meetAnswerRecordId(box); } },
+  // The beacon rows (beacon-ports.ts). A pair id is derived from the passphrase, so a restore that changed the passphrase-derived keys on a device holding them would orphan every row (the
+  // lookups find nothing, read "no latch", and a Block would silently stop applying). They count by themselves: a device with latch rows and NO contacts (a Remove deletes the contact and
+  // keeps the latch) is held.
+  { name: 'beacon-pair-rows', opens: 'payload', kind: 'beacon', json: true, aad: beaconRowAad },
+  { name: 'beacon-latch-rows', opens: 'payload', kind: 'beacon', json: true, aad: beaconRowAad },
+  // The identity hold rows (identity-hold-store.ts): the row id and the seal key both come from the passphrase, so a restore under another one on a device holding them would leave every
+  // row unfindable, and "no record" would read as "this person never changed keys".
+  { name: 'identity-hold-rows', opens: 'payload', kind: 'hold', json: true, aad: holdRowAad },
+  // The waiting-document rows: row-local like the Gate itself (the table says so), one damaged row is operational invite state and never refuses a restore or an unlock.
+  { name: 'gate-document-rows', opens: 'payload', kind: 'gate-document', json: true, aad: (_fp, key) => key },
+] as const satisfies ReadonlyArray<{ name: HeldName } & HeldHow>;
+/** A held entry of the table without a line above is named in the type error here. */
+const _everyHeldEntryHasALine: [Exclude<HeldName, (typeof HELD_LINES)[number]['name']>] extends [never] ? true : Exclude<HeldName, (typeof HELD_LINES)[number]['name']> = true;
+void _everyHeldEntryHasALine;
+
+/**
+ * The start of an owner's rows in a family, or null when this owner can have none. The beacon ports decide that for their own rows: for an owner id of an odd form they write nothing.
+ * A prefix in the table that isn't the ports' own would make a walk miss every stop, so that throws.
+ */
+function familyPrefixOf(thing: StoredThing, prefix: string, fingerprint: string): string | null {
+  const start = `${prefix}${fingerprint}:`;
+  if (thing.name !== 'beacon-pair-rows' && thing.name !== 'beacon-latch-rows') return start;
+  const own = beaconRowPrefixes(fingerprint);
+  if (own.length === 0) return null;
+  if (!own.includes(start)) throw new StoredThingsMismatch(`'${thing.name}' isn't where the beacon ports keep it`);
+  return start;
+}
+
+type RowAsStored = Record<string, unknown>;
+
+/** Every stored row of one entry for this owner, with its key, as it lies there. Reads only; a read that fails throws. */
+async function storedRowsOf(thing: StoredThing, fingerprint: string): Promise<Array<{ key: string; row: RowAsStored }>> {
+  const at = thing.at;
+  if (at.in === 'store') {
+    if (at.store === 'contacts') return (await txGetByIndex<RowAsStored>('contacts', 'owner', fingerprint)).filter(Boolean).map((row) => ({ key: String(row.id), row }));
+    const row = await txGet<RowAsStored>(at.store, fingerprint);
+    return row ? [{ key: fingerprint, row }] : [];
+  }
+  if (at.in === 'setting') {
+    const key = `${at.prefix}${fingerprint}`;
+    const row = await txGet<RowAsStored>('settings', key);
+    return row ? [{ key, row }] : [];
+  }
+  if (at.in === 'family') {
+    const start = familyPrefixOf(thing, at.prefix, fingerprint);
+    const out: Array<{ key: string; row: RowAsStored }> = [];
+    for (const key of start === null ? [] : await txKeysWithPrefix('settings', start)) {
+      const row = await txGet<RowAsStored>('settings', key);
+      if (row) out.push({ key, row });
+    }
+    return out;
+  }
+  throw new StoredThingsMismatch(`no walk reads '${thing.name}'`);
+}
+
+type SealedPayload = { iv?: unknown; ciphertext?: unknown; enc_version?: number } | null | undefined;
+
+function heldRecordOf(how: HeldHow, thing: HeldThing, fingerprint: string, key: string, row: RowAsStored): HeldRecord {
+  if (how.opens === 'key-row') {
+    const store = (thing.at as { store: string }).store;
+    return { kind: 'key', identityKey: how.identityKey === true, keySource: 'record-salt', salt: typeof row.salt === 'string' ? row.salt : undefined, form: keyRecordForm(store, row), open: (k) => ownerRowOpens(store, fingerprint, row, k), attempt: (k) => tryOwnerRow(store, fingerprint, row, k) };
+  }
+  if (how.opens === 'contact-row') {
+    return { kind: 'contact', keySource: 'settings-salt', form: contactRowForm(row), open: async (k) => { await decryptContactRecord(k, row.id as string, row.owner_fingerprint as string, { enc_version: row.enc_version as number, iv: row.iv as string, ciphertext: row.ciphertext as string }); return true; } };
+  }
+  const aad = how.aad(fingerprint, key);
+  let payload: SealedPayload = null;
+  if (!how.json) payload = row.value as SealedPayload;
+  else if (typeof row.value === 'string') { try { payload = JSON.parse(row.value); } catch { payload = null; } }
+  const form: HeldForm = aad === null ? 'malformed' : sealedPayloadForm(payload);
+  return { kind: how.kind, keySource: 'settings-salt', form, ...(thing.held === 'row-local' ? { rowLocal: true as const } : {}), open: async (k) => { await decryptContactRecord(k, aad!, fingerprint, { enc_version: payload!.enc_version, iv: payload!.iv as string, ciphertext: payload!.ciphertext as string }); return true; } };
+}
+
 /**
  * THE ONE DEFINITION of what a device holds for an owner. Three questions are answered from it and from nothing else, so they cannot disagree about what counts:
  * deviceHoldsOwner (is the set non-empty), passphraseOpensEveryHeldKeyRecord (does this passphrase open every encrypted member) and sessionOpensOwner (does the open
  * session). A record type added here is seen by all three; one left out is a hole (held, never checked) or a dead end (checked, never openable) for all three.
- * Members: the key stores, the contact rows, every OWNER_SEALED_SETTINGS record, every beacon pair and latch row and every identity hold row (collections: each row is a member).
+ * Members: every entry of the table (sealed-stores.ts) marked `held`, opened as HELD_LINES says: the key stores, the contact rows, every OWNER_SEALED_SETTINGS record, and each row of the
+ * meeting answers, the beacon pairs and latches, the identity holds and the waiting documents.
  * NOT a member: the contact book manifest. It is a MAC over the book, not a record that can be opened, and nothing is orphaned by it (every contact write rewrites it);
  * counting it would hold a device with nothing to open, and the restore would then refuse under every passphrase, the right one included.
  * Reads only.
  */
 async function readHeldSet(fingerprint: string): Promise<HeldRecord[]> {
   const held: HeldRecord[] = [];
-  for (const store of OWNER_KEY_STORES) {
-    const record = await txGet<{ enc_version?: number; salt?: unknown; iv?: unknown; ciphertext?: unknown }>(store, fingerprint);
-    if (!record) continue;
-    held.push({ kind: 'key', identityKey: store === 'keys', keySource: 'record-salt', salt: typeof record.salt === 'string' ? record.salt : undefined, form: keyRecordForm(store, record as Record<string, unknown>), open: (key) => ownerRowOpens(store, fingerprint, record, key), attempt: (key) => tryOwnerRow(store, fingerprint, record, key) });
-  }
-  // Contacts and every owner-sealed settings record are under the session key (the settings salt), not under a record's own salt. Key rows under B beside a contact or a
-  // sealed record (a blocklist, the receipts default, ...) under A is the two-passphrase state, and a restore that wrote more rows there would read as "stopped partway"
-  // on every re-run, or leave a record unreadable for good.
-  for (const rec of await txGetByIndex<any>('contacts', 'owner', fingerprint)) {
-    if (!rec) continue;
-    held.push({ kind: 'contact', keySource: 'settings-salt', form: contactRowForm(rec), open: async (key) => { await decryptContactRecord(key, rec.id, rec.owner_fingerprint, { enc_version: rec.enc_version, iv: rec.iv, ciphertext: rec.ciphertext }); return true; } });
-  }
-  for (const sealed of OWNER_SEALED_SETTINGS) {
-    const row = await txGet<{ key: string; value?: { iv?: unknown; ciphertext?: unknown; enc_version?: number } }>('settings', sealed.settingKey(fingerprint));
-    if (!row) continue;
-    const value = row.value;
-    const rowLocal = sealed.recordId === ATREST_CODES_RECORD_ID || sealed.recordId === ATREST_GATE_RECORD_ID ? true as const : undefined;
-    held.push({ kind: 'sealed', keySource: 'settings-salt', form: sealedPayloadForm(value), ...(rowLocal ? { rowLocal } : {}), open: async (key) => { await decryptContactRecord(key, sealed.recordId, fingerprint, { enc_version: value!.enc_version, iv: value!.iv as string, ciphertext: value!.ciphertext as string }); return true; } });
-  }
-  // Meeting-answer waiting rows are a device-only COLLECTION: one sealed settings row per invite mailbox. Each must count as held, or a restore under
-  // another passphrase would leave an answer it cannot open that a later event could mistake for absent. The mailbox in the settings key is also its AAD.
-  for (const key of await txKeysWithPrefix('settings', meetAnswerSettingPrefix(fingerprint))) {
-    const row = await txGet<{ key: string; value?: { iv?: unknown; ciphertext?: unknown; enc_version?: number } }>('settings', key);
-    const box = meetAnswerBoxFromSettingKey(fingerprint, key);
-    if (!row) continue;
-    const aad = box === null ? null : meetAnswerRecordId(box);
-    const form: HeldForm = aad === null ? 'malformed' : sealedPayloadForm(row.value);
-    held.push({ kind: 'sealed', keySource: 'settings-salt', form, open: async (k) => { await decryptContactRecord(k, aad!, fingerprint, { enc_version: row.value!.enc_version, iv: row.value!.iv as string, ciphertext: row.value!.ciphertext as string }); return true; } });
-  }
-  // The beacon pair and latch rows (beacon-ports.ts) are COLLECTIONS, so each row is a member, not one per collection. A pair id is derived from the passphrase, so a restore
-  // that changed the passphrase-derived keys on a device holding them would orphan every row (the lookups find nothing, read "no latch", and a Block would silently stop
-  // applying). They count by themselves: a device with latch rows and NO contacts (a Remove deletes the contact and keeps the latch) is held.
-  for (const prefix of beaconRowPrefixes(fingerprint)) {
-    for (const key of await txKeysWithPrefix('settings', prefix)) {
-      const row = await txGet<{ key: string; value?: unknown }>('settings', key);
-      if (!row) continue;
-      const aad = beaconRowAad(fingerprint, key);
-      const raw = row.value;
-      let payload: { iv?: unknown; ciphertext?: unknown; enc_version?: number } | null = null;
-      if (aad !== null && typeof raw === 'string') { try { payload = JSON.parse(raw); } catch { payload = null; } }
-      const form: HeldForm = aad === null ? 'malformed' : sealedPayloadForm(payload);
-      held.push({ kind: 'beacon', keySource: 'settings-salt', form, open: async (k) => { await decryptContactRecord(k, aad!, fingerprint, { enc_version: payload!.enc_version, iv: payload!.iv as string, ciphertext: payload!.ciphertext as string }); return true; } });
-    }
-  }
-  // The identity hold rows (identity-hold-store.ts) are a COLLECTION too: each person's row is a member. Its row id and its seal key both come from the passphrase, so a
-  // restore under another one on a device holding them would leave every row unfindable, and "no record" would read as "this person never changed keys".
-  for (const key of await txKeysWithPrefix('settings', holdRowPrefix(fingerprint))) {
-    const row = await txGet<{ key: string; value?: unknown }>('settings', key);
-    if (!row) continue;
-    const holdAad = holdRowAad(fingerprint, key);
-    const raw = row.value;
-    let payload: { iv?: unknown; ciphertext?: unknown; enc_version?: number } | null = null;
-    if (holdAad !== null && typeof raw === 'string') { try { payload = JSON.parse(raw); } catch { payload = null; } }
-    const form: HeldForm = holdAad === null ? 'malformed' : sealedPayloadForm(payload);
-    held.push({ kind: 'hold', keySource: 'settings-salt', form, open: async (k) => { await decryptContactRecord(k, holdAad!, fingerprint, { enc_version: payload!.enc_version, iv: payload!.iv as string, ciphertext: payload!.ciphertext as string }); return true; } });
-  }
-  // The waiting-document rows are a collection too, and row-local like the Gate itself: one damaged row is operational invite state and never refuses a restore or an unlock.
-  for (const key of await txKeysWithPrefix('settings', gateDocumentRowPrefix(fingerprint))) {
-    const row = await txGet<{ key: string; value?: unknown }>('settings', key);
-    if (!row) continue;
-    const raw = row.value;
-    let payload: { iv?: unknown; ciphertext?: unknown; enc_version?: number } | null = null;
-    if (typeof raw === 'string') { try { payload = JSON.parse(raw); } catch { payload = null; } }
-    const form = sealedPayloadForm(payload);
-    held.push({ kind: 'gate-document', keySource: 'settings-salt', form, rowLocal: true, open: async (k) => { await decryptContactRecord(k, key, fingerprint, { enc_version: payload!.enc_version, iv: payload!.iv as string, ciphertext: payload!.ciphertext as string }); return true; } });
+  for (const { thing, line } of heldInOrder(STORED_THINGS, HELD_LINES)) {
+    for (const { key, row } of await storedRowsOf(thing, fingerprint)) held.push(heldRecordOf(line, thing, fingerprint, key, row));
   }
   return held;
 }
@@ -6767,43 +6806,19 @@ export async function deviceHoldsOwner(fingerprint: string): Promise<boolean> {
 const digestOf = async (value: unknown): Promise<string> =>
   toBase64(new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(JSON.stringify(value)))));
 
-/** Read-only. Throws when any store cannot be read: the caller treats a snapshot it could not take as "unknown", never as "unchanged". */
+/**
+ * Every entry of the table marked `snapshot`: how many rows, and a digest over them. Of a family each row's key and value count, sorted by key.
+ * Read-only. Throws when any store cannot be read: the caller treats a snapshot it could not take as "unknown", never as "unchanged". An entry is never left out: a place missing from both
+ * pictures would read as "nothing was saved".
+ */
 export async function snapshotOwnerRows(fingerprint: string): Promise<OwnerSnapshot> {
   const out: OwnerSnapshot = {};
-  const put = async (place: string, rows: unknown[]) => { out[place] = { n: rows.length, d: await digestOf(rows) }; };
-  for (const store of ['identities', ...OWNER_KEY_STORES]) {
-    const row = await txGet<unknown>(store, fingerprint);
-    await put(store, row ? [row] : []);
+  for (const { thing, place } of snapshotPlaces(STORED_THINGS)) {
+    const family = thing.at.in === 'family';
+    const rows = (await storedRowsOf(thing, fingerprint)).sort((a, b) => (family ? (a.key < b.key ? -1 : a.key > b.key ? 1 : 0) : a.key.localeCompare(b.key)));
+    const seen = family ? rows.map(({ key, row }) => ({ key, value: row.value })) : rows.map(({ row }) => row);
+    out[place] = { n: seen.length, d: await digestOf(seen) };
   }
-  const contacts = (await txGetByIndex<{ id?: string }>('contacts', 'owner', fingerprint)).slice().sort((a, b) => String(a.id).localeCompare(String(b.id)));
-  await put('contacts', contacts);
-  const manifest = await txGet<unknown>('settings', contactManifestSettingKey(fingerprint));
-  await put('contact-manifest', manifest ? [manifest] : []);
-  for (const sealed of OWNER_SEALED_SETTINGS) {
-    const row = await txGet<unknown>('settings', sealed.settingKey(fingerprint));
-    await put(`sealed:${sealed.name}`, row ? [row] : []);
-  }
-  // Meeting-answer waiting rows are a COLLECTION too. A restore never writes them; the snapshot sees their exact keys and sealed values.
-  const meetRows: unknown[] = [];
-  for (const key of (await txKeysWithPrefix('settings', meetAnswerSettingPrefix(fingerprint))).slice().sort()) meetRows.push({ key, value: (await txGet<{ value?: unknown }>('settings', key))?.value });
-  await put('meet-answer-waiting-rows', meetRows);
-  // The beacon pair and latch rows are COLLECTIONS: one entry per prefix, the count and the digest of the key-sorted key + value rows. A restore never writes them, so an
-  // entry that did not change is a runtime check of "a restore does not touch a Block", not only a test assertion; one that did change is read like any other place.
-  const [pairPrefix, latchPrefix] = beaconRowPrefixes(fingerprint);
-  for (const [place, prefix] of [['beacon-pair-rows', pairPrefix], ['beacon-latch-rows', latchPrefix]] as const) {
-    const keys = prefix ? (await txKeysWithPrefix('settings', prefix)).slice().sort() : [];
-    const rows: unknown[] = [];
-    for (const key of keys) rows.push({ key, value: (await txGet<{ value?: unknown }>('settings', key))?.value });
-    await put(place, rows);
-  }
-  // The identity hold rows, the same way: a restore never writes them (the vault's carriage is its own change).
-  const holdRows: unknown[] = [];
-  for (const key of (await txKeysWithPrefix('settings', holdRowPrefix(fingerprint))).slice().sort()) holdRows.push({ key, value: (await txGet<{ value?: unknown }>('settings', key))?.value });
-  await put('identity-hold-rows', holdRows);
-  // The waiting-document rows, the same way. They are a collection of their own: a restore may write them through `gate_documents`, and a change is accounted as such.
-  const documentRows: unknown[] = [];
-  for (const key of (await txKeysWithPrefix('settings', gateDocumentRowPrefix(fingerprint))).slice().sort()) documentRows.push({ key, value: (await txGet<{ value?: unknown }>('settings', key))?.value });
-  await put('gate-document-rows', documentRows);
   return out;
 }
 

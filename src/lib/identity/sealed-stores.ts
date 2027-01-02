@@ -75,7 +75,7 @@ const setting = (prefix: string): StorePlace => ({ in: 'setting', prefix });
 const family = (prefix: string): StorePlace => ({ in: 'family', prefix });
 const device = (key: string): StorePlace => ({ in: 'device', key });
 
-export const STORED_THINGS: readonly StoredThing[] = [
+const TABLE = [
   // ── the identity's keys ──
   { name: 'keys', at: store('keys'), bound: 'none', lost: 'remade', back: 'envelope', held: 'member', snapshot: true, why: 'the identity\'s private key' },
   { name: 'pq_keys', at: store('pq_keys'), bound: 'none', lost: 'remade', back: 'envelope', held: 'member', snapshot: true, why: 'its post-quantum keys' },
@@ -185,7 +185,13 @@ export const STORED_THINGS: readonly StoredThing[] = [
   { name: 'issued-grow-codes', at: device('issued_grow_codes'), plain: true, why: 'the old form of the codes given out: read, moved and cleared' },
   { name: 'issued-grow-notices-expired', at: device('issued_grow_notices_expired'), plain: true, why: 'one number for each owner' },
   { name: 'grow-gate-arrivals', at: device('grow_gate_arrivals'), plain: true, why: 'the old form of who waits: read, moved and cleared' },
-];
+] as const satisfies readonly StoredThing[];
+
+export const STORED_THINGS: readonly StoredThing[] = TABLE;
+
+/** The names of the entries marked `held`, as a type: whoever walks them has to have a line for each, or the code doesn't compile. */
+export type HeldName = Extract<(typeof TABLE)[number], { readonly held: string }>['name'];
+export type HeldThing = StoredThing & { readonly held: 'member' | 'row-local' };
 
 /** The entries a stored row belongs to, by its object store and its key (a settings row) or its store alone. Exactly one, or something is missing in the table. */
 export function entriesOfRow(store: string, key: string): StoredThing[] {

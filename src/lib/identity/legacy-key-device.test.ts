@@ -584,7 +584,7 @@ test('P2 every sealed settings family is accounted for: the owner records and th
   const ids = new Set([...code(SRC).matchAll(/encryptContactRecord\(\s*(?:snap\.key|snapshot\(\)\.key)\s*,\s*([A-Za-z][A-Za-z0-9_]*)\s*,/g)].map((m) => m[1]));
   const listed = new Map<string, string>();
   for (const m of code(SRC).matchAll(/\{\s*name:\s*'([a-z-]+)',\s*recordId:\s*([A-Z_]+)\s*,/g)) listed.set(m[2], m[1]);
-  const settingsNames = new Set(store.OWNER_SEALED_SETTINGS.map((s) => s.name));
+  const settingsNames = new Set<string>(store.OWNER_SEALED_SETTINGS.map((s) => s.name));
   const cacheNames = new Set(store.OWNER_SEALED_CACHES.map((s) => s.name));
   const READ = 'counted by deviceKeyState (readHeldSet)';
   const decision = (id: string): string => {

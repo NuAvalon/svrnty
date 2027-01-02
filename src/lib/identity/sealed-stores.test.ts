@@ -16,7 +16,7 @@ const SRC = new URL('../../', import.meta.url).pathname;
 const files = (dir: string): string[] => readdirSync(dir).flatMap((f) => {
   const p = join(dir, f);
   if (statSync(p).isDirectory()) return f === 'node_modules' ? [] : files(p);
-  return /\.tsx?$/.test(f) && !/\.test\.tsx?$/.test(f) ? [p] : [];
+  return /\.(?:tsx?|mjs|js)$/.test(f) && !/\.test\.(?:tsx?|mjs|js)$/.test(f) ? [p] : [];
 });
 const code = (p: string) => readFileSync(p, 'utf8').split('\n').filter((l) => !/^\s*(\/\/|\*|\/\*)/.test(l)).join('\n');
 // What lies outside src/ and is shipped: the pages and the two files Next starts by itself.
@@ -146,13 +146,15 @@ test('T5 every row the app was seen to write belongs to exactly one entry, and t
   assert.deepEqual(sorted(STORED_THINGS.filter((t) => t.at.in !== 'database' && !hit.has(t.name)).map((t) => t.name)), NEVER_WRITTEN);
 });
 
-test('T7 the table only says: it imports nothing, calls nothing that reads or writes, and no shipped file takes its names from it yet', () => {
+test('T7 the table only says: it imports nothing, calls nothing that reads or writes, and the only shipped files that use it are the two of the walk', () => {
   // Three guards elsewhere let this one file name rows that only their own store may write (gate-claim-glue G35, know-clock-ports KC10, owner-data-start-over T7+). This is what they rely on.
   const table = code(join(SRC, 'lib/identity/sealed-stores.ts'));
   assert.ok(table.includes('STORED_THINGS'), 'the table is found');
   assert.doesNotMatch(table, /^\s*import\b|\bimport\(|\brequire\(|indexedDB|localStorage|\bawait\b|\basync\b|\.(?:put|add|delete|get|cas)\(/m);
   assert.ok(outside.length > 20, `control: app/ was walked (${outside.length})`);
-  assert.deepEqual([...sources, ...outside].filter((s) => /sealed-stores(?:\.(?:ts|js))?['"`]/.test(s.text)).map((s) => s.p), [], 'a file that uses the table: look at the three guards first, then name it here');
+  assert.deepEqual([...sources, ...outside].filter((s) => /sealed-stores(?:\.(?:ts|js))?['"`]/.test(s.text)).map((s) => s.p), ['lib/identity/client-store.ts', 'lib/identity/sealed-walk.ts'], 'another file that uses the table: look at the three guards first, then name it here');
+  // Looked at for the walk: client-store.ts is the one file all three guards allow anyway, and sealed-walk.ts only joins two lists and reads no store.
+  assert.doesNotMatch(code(join(SRC, 'lib/identity/sealed-walk.ts')), /indexedDB|localStorage|\bawait\b|\basync\b|\btx[A-Z]\w*\(|client-store/);
 });
 
 test('T6 every entry has exactly one answer to "what if it can\'t be opened", and a strict one says which state', () => {
@@ -251,10 +253,8 @@ test('T2 the table says of every entry whether the two walks see it, and the wal
 
 test('T2b the three rows that are counted but never refuse are the ones the walk itself calls row-local', () => {
   assert.deepEqual(sorted(STORED_THINGS.filter((t) => t.held === 'row-local').map((t) => t.name)), ['atrest-codes', 'atrest-gate', 'gate-document-rows']);
-  const a = store.indexOf('async function readHeldSet('); const walk = store.slice(a, store.indexOf('\n}\n', a));
-  assert.match(walk, /recordId === ATREST_CODES_RECORD_ID \|\| sealed\.recordId === ATREST_GATE_RECORD_ID \? true/);
-  assert.equal(walk.split('rowLocal: true').length - 1, 1, 'one more place: the waiting documents');
-  assert.match(walk, /kind: 'gate-document', keySource: 'settings-salt', form, rowLocal: true/);
+  assert.match(store, /\.\.\.\(thing\.held === 'row-local' \? \{ rowLocal: true as const \} : \{\}\)/, 'the walk takes it from the table');
+  assert.equal(store.split('rowLocal: true as const').length - 1, 1, 'and from nowhere else');
 });
 
 test('T2c what the unlock asks beside the held set is in the table, and not in the held set', () => {
