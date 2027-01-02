@@ -14,7 +14,8 @@ import { SoverentityIdentity } from './core';
 import { buildOwnCard } from './own-card';
 import { marksSecret, WORDS_AND_SECRET } from './keys-from';
 import { deriveIdentityKeyMaterial } from './seed-keys';
-import { assertSignUpCanComeBack } from './seed-genesis';
+import { assertSignUpCanComeBack, seedGenesis } from './seed-genesis';
+import { initNotesStore, listThreads, lockNotesStore, putThread } from '../messaging/store';
 import { mailboxRootFromMasterSecret } from '../crypto/mailbox-auth-seed';
 import { deriveDeviceMailboxKeypair } from '../crypto/mailbox-keys';
 import { mailboxPublicOf } from './device-mailbox';
@@ -83,6 +84,40 @@ test('T5 sign-up with both halves, then words + file on a clean device: the same
   const next = (await store.readFileLockParts(fp))!;
   assert.deepEqual(next.fileKey, fileKey, 'the next backup gets the same lock');
   assert.deepEqual(vaultSecretOf(await bundleOf(next.envelope, words)), s, 'and holds the second secret again');
+});
+
+test('the chats on this phone open again after a restore with the words, for both kinds: the key record comes back with the same passphrase', async () => {
+  const thread = { thread_id: 't1', kind: 'direct', participants: [], created_at: '2026-01-01T00:00:00Z', last_activity: '2026-01-01T00:00:00Z' } as unknown as Parameters<typeof putThread>[0];
+  const chatsWith = async (passphrase: string, fp: string) => {
+    lockNotesStore();
+    await initNotesStore(passphrase, fp, { reconcile: false });
+    return (await listThreads()).length;
+  };
+  for (const [what, signUp] of Object.entries({ 'words and a second secret': two, 'the words alone': one })) {
+    const { fp, words, vault } = await setup(signUp);
+    const before = (await store.loadKey(fp))!.passphrase;
+    assert.equal(await chatsWith(before, fp), 0);
+    await putThread(thread);
+    const file = await fileWith(vault);
+    await reset(); // the identity is gone from this phone, its chats are not
+    await restoreIdentityFromSeedVault(file, words, password, 'lost_locked');
+    const after = (await store.loadKey(fp))!.passphrase;
+    assert.equal(after, before, what);
+    assert.equal(await chatsWith('another passphrase', fp), 0, `${what}, control: the chats are sealed under it`);
+    assert.equal(await chatsWith(after, fp), 1, what);
+  }
+  lockNotesStore();
+});
+
+test('only a second secret makes the passphrase: for the words alone it is drawn, as it always was, and its envelope carries it', async () => {
+  const master = new Uint8Array(32).fill(3);
+  const [a, b] = [await seedGenesis(master), await seedGenesis(master)];
+  assert.notEqual(a.passphrase, b.passphrase);
+  assert.equal(a.keyBundle.classical_passphrase, a.passphrase);
+  const secret = new Uint8Array(32).fill(4);
+  const [c, d] = [await seedGenesis(master, secret), await seedGenesis(master, secret)];
+  assert.equal(c.passphrase, d.passphrase);
+  assert.equal(c.keyBundle.classical_passphrase, undefined, 'the envelope holds the second secret instead');
 });
 
 test('T12 the same words with two second secrets: two fingerprints, one id', async (t) => {
