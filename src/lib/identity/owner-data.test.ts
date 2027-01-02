@@ -312,7 +312,7 @@ test("M5 three ids bound to the owner: a's history ciphertext moved into a's car
 });
 
 test('M6 all three are in OWNER_SEALED_SETTINGS, so the owner snapshot (and the held set the restore walks) sees each one', async () => {
-  const names = OWNER_SEALED_SETTINGS.map((s) => s.name);
+  const names: string[] = OWNER_SEALED_SETTINGS.map((s) => s.name);
   for (const name of ['method-history', 'owner-card', 'local-methods']) assert.ok(names.includes(name), `${name} listed`);
   const a = await unlockedOwner();
   const empty = await snapshotOwnerRows(a);

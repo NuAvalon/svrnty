@@ -9,6 +9,7 @@ import assert from 'node:assert/strict';
 import { readFileSync, readdirSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import * as store from '@/lib/identity/client-store';
+import { STORED_THINGS } from './sealed-stores';
 
 const PASS_A = 'know-clock-ports-pass-A';
 const PASS_B = 'know-clock-ports-pass-B';
@@ -224,6 +225,7 @@ test('KC9 static: one family, one write, no delete; never read by the held set, 
   assert.doesNotMatch(port, /Math\.max/, 'never only-forward');
   assert.match(port, /isOwnerVerifiedBySession\(ownerFingerprint\)/, 'the proof that this session is the owner\'s');
   assert.match(port, /epochExpectOf\(/, 'the write is judged by the session it read under');
+  assert.deepEqual(STORED_THINGS.filter((t) => /^know-clock/.test(t.name)).map((t) => [t.held, t.snapshot]), [[undefined, undefined]], 'the two walks go by the table (sealed-stores.ts), and it keeps them out');
   for (const head of ['async function readHeldSet(', 'export async function exportAll(', 'export async function importAll(', 'async function readLinksForVault(', 'async function snapshotOwnerRows(']) {
     assert.doesNotMatch(bodyOf(head), /KNOW_CLOCK|know_clock|KnowClock|knowClock/, `${head} never reads it`);
   }

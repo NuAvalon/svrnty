@@ -22,6 +22,7 @@ import { applyVisibility } from '@/lib/contacts/contact-visibility';
 import { createKnowFill, type KnowFillCarrier } from '@/lib/trust/know-fill';
 import { KNOW_INPUT_FAMILIES, KNOW_LAP_FAMILY, KNOW_OWED_FAMILY, knowInputOwner, lapBody, owedBody, parseLap, parseOwed } from '@/lib/trust/know-owed';
 import * as store from '@/lib/identity/client-store';
+import { STORED_THINGS } from './sealed-stores';
 
 const FLAG = 'NEXT_PUBLIC_KNOW_TEST_BUILD';
 let alice: HybridRecipient; let bob: HybridRecipient; let carol: HybridRecipient;
@@ -341,6 +342,7 @@ test('KO10 static: one place writes "owed" for an act, no input row is written a
   assert.deepEqual(around, [], 'an input row written without the mark');
   for (const f of KNOW_INPUT_FAMILIES) assert.equal(knowInputOwner(`${f}${'ab'.repeat(32)}:rest`), 'ab'.repeat(32));
   for (const k of [KNOW_OWED_FAMILY, KNOW_LAP_FAMILY, 'know_clock:', 'carrier_row:', 'identity_holdx:']) assert.equal(knowInputOwner(`${k}o`), null, k);
+  assert.deepEqual(STORED_THINGS.filter((t) => /^know-(owed|lap)/.test(t.name)).map((t) => [t.held, t.snapshot]), [[undefined, undefined], [undefined, undefined]], 'the two walks go by the table (sealed-stores.ts), and it keeps them out');
   for (const head of ['async function readHeldSet(', 'export async function exportAll(', 'export async function importAll(', 'async function readLinksForVault(', 'async function snapshotOwnerRows(']) {
     const at = src.indexOf(head);
     assert.ok(at >= 0, head);

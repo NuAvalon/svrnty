@@ -7,14 +7,22 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync, readdirSync, statSync } from 'node:fs';
 import { join } from 'node:path';
+import { STORED_THINGS } from './sealed-stores';
 
 const root = new URL('../../', import.meta.url).pathname; // src/
 const store = readFileSync(new URL('./client-store.ts', import.meta.url), 'utf8');
+/** What the walk over the held set goes through: the table says it (sealed-stores.ts), and sealed-walk.test.ts N1 holds that exactly these are opened, in order. */
+const heldNames = STORED_THINGS.filter((t) => t.held).map((t) => t.name);
+const notHeld = (what: RegExp, least: number, why: string) => {
+  const met = STORED_THINGS.filter((t) => what.test(t.name));
+  assert.ok(met.length >= least, `control: the entries are found (${met.length})`);
+  assert.deepEqual(met.filter((t) => t.held).map((t) => t.name), [], why);
+};
 
 const listBody = (() => {
   const a = store.indexOf('export const OWNER_SEALED_SETTINGS');
   assert.ok(a >= 0, 'the list exists');
-  const b = store.indexOf('\n];', a);
+  const b = store.indexOf('\n] as const', a);
   assert.ok(b > a, 'the list ends');
   return store.slice(a, b);
 })();
@@ -61,8 +69,7 @@ test('S1b the cache list holds ONLY the trust-line tables, shares nothing with t
   for (const c of caches) {
     assert.equal(listed.some((l) => l.name === c.name || l.recordId === c.recordId || l.settingKey === c.settingKey), false, `${c.name} is not also an owner record`);
   }
-  const held = store.slice(store.indexOf('async function readHeldSet('), store.indexOf('\n}\n', store.indexOf('async function readHeldSet(')));
-  assert.doesNotMatch(held, /OWNER_SEALED_CACHES|trust_line|TRUST_LINE|know_session|KnowSession|knowSession|know_viewer|KnowViewer|knowViewer|carrier_|CarrierStore|carrierSealer/, 'the held set never enumerates a cache or a carrier row: a leftover row can never refuse a restore');
+  notHeld(/^(trust-line-tables|know-|carrier-)/, 19, 'the held set never has a cache or a carrier row: a leftover row can never refuse a restore');
   const ex = store.slice(store.indexOf('export async function exportAll('), store.indexOf('\n}\n', store.indexOf('export async function exportAll(')));
   assert.ok(ex.length > 0, 'exportAll exists');
   assert.doesNotMatch(ex, /OWNER_SEALED_CACHES|trust_line|TRUST_LINE|TrustLine|know_session|KnowSession|knowSession|know_viewer|KnowViewer|knowViewer|carrier_|CarrierStore|carrierSealer/, 'exportAll never names the tables, the Know session rows or the carrier rows');
@@ -89,15 +96,14 @@ test('S3 the sealed writes that are NOT a listed record are exactly six: the con
   const k = store.indexOf('function knowSessionSealer(');
   assert.ok(k >= 0, 'the Know session sealer exists');
   assert.match(store.slice(k, store.indexOf('\n}\n', k)), /encryptContactRecord\(\s*snapshot\(\)\.key\s*,\s*knowAad\s*,/, 'the knowAad site is the Know session sealer');
-  const heldK = store.indexOf('async function readHeldSet(');
-  assert.doesNotMatch(store.slice(heldK, store.indexOf('\n}\n', heldK)), /know_session|KnowSession|knowSession|know_viewer|KnowViewer|knowViewer/, 'and the held set does not enumerate it: the exemption is stated, not an oversight');
+  notHeld(/^know-/, 8, 'and the held set does not have it: the exemption is stated, not an oversight');
   // The carrier site, classified: its rows are DEVICE-ONLY transport state of the update carrier (carrier-store.ts), not owner records and never in a backup (a restore =
   // keys kept, rows gone), so they are DELIBERATELY not members of the held set. Unlike a cache they are never reset in bulk: the carrier's guard resets one row at a time
   // when the owner's canary still opens (update-carrier.ts UNREADABLE ROWS; carrier-repair.test.ts Q1-Q5).
   const c = store.indexOf('function carrierSealer(');
   assert.ok(c >= 0, 'the carrier sealer exists');
   assert.match(store.slice(c, store.indexOf('\n}\n', c)), /encryptContactRecord\(\s*snapshot\(\)\.key\s*,\s*carrierAad\s*,/, 'the carrierAad site is the carrier sealer');
-  assert.doesNotMatch(store.slice(heldK, store.indexOf('\n}\n', heldK)), /carrier_|CarrierStore|carrierSealer/, 'and the held set does not enumerate it: the exemption is stated, not an oversight');
+  notHeld(/^carrier-/, 10, 'and the held set does not have it: the exemption is stated, not an oversight');
   // The identity hold site, classified: its rows are OWNER RECORDS on the device (identity-hold-store.ts: what this phone knows of one person's key changes), so
   // unlike the Know and carrier rows they ARE members of the held set (S5b): a restore under another passphrase is refused while one exists. A sealer of its own, so
   // a change to another collection's sealer can't move these rows.
@@ -112,16 +118,16 @@ test('S3 the sealed writes that are NOT a listed record are exactly six: the con
   const g = store.indexOf('async function sealGateClaimRow(');
   assert.ok(g >= 0, 'the replay store\'s sealer exists');
   assert.match(store.slice(g, store.indexOf('\n}\n', g)), /encryptContactRecord\(\s*(?:snap\.key|snapshot\(\)\.key)\s*,\s*recordId\s*,/, 'the recordId site is the replay store\'s sealer');
-  const held = store.indexOf('async function readHeldSet(');
-  assert.doesNotMatch(store.slice(held, store.indexOf('\n}\n', held)), /gc:|gc_salt|GateClaim/, 'and the held set does not enumerate it: that exemption is the classification above, stated, not an oversight');
+  notHeld(/^gate-claim-/, 2, 'and the held set does not have it: that exemption is the classification above, stated, not an oversight');
 });
 
 test('S3b the one sealed write whose record id is computed at the call is the waiting answer of a meeting (one row per invite mailbox): it is IN the held set and in the restore snapshot, never in an export', () => {
   const m = [...store.matchAll(/encryptContactRecord\(\s*(?:snap\.key|snapshot\(\)\.key)\s*,\s*([a-z][A-Za-z0-9_]*\([^()]*\))\s*,/g)].map((x) => x[1]);
   assert.deepEqual(m, ['meetAnswerRecordId(rec.box)'], 'another one needs a review: is it an owner record, a cache or device-only state?');
   const body = (head: string) => { const at = store.indexOf(head); assert.ok(at >= 0, head); return store.slice(at, store.indexOf('\n}\n', at)); };
-  assert.match(body('async function readHeldSet('), /txKeysWithPrefix\('settings', meetAnswerSettingPrefix\(fingerprint\)\)/, 'a restore under another passphrase is refused while one waits');
-  assert.match(body('export async function snapshotOwnerRows('), /meetAnswerSettingPrefix\(fingerprint\)/);
+  const entry = STORED_THINGS.find((t) => t.name === 'meet-answer-rows');
+  assert.equal(entry?.held, 'member', 'a restore under another passphrase is refused while one waits');
+  assert.equal(entry?.snapshot, true);
   assert.doesNotMatch(body('export async function exportAll('), /meet_answer|[mM]eetAnswer/);
 });
 
@@ -149,29 +155,30 @@ const fnOf = (head: string) => {
   return codeOnlyText(store.slice(a, Math.min(...ends)));
 };
 const heldSetBody = fnOf('async function readHeldSet(');
+const heldLines = codeOnlyText(store.slice(store.indexOf('const HELD_LINES = ['), store.indexOf('\n] as const satisfies', store.indexOf('const HELD_LINES = ['))));
+const rowsBody = fnOf('async function storedRowsOf(');
+const recordBody = fnOf('function heldRecordOf(');
 const openLoopBody = fnOf('async function openHeldRecords(');
 
 test('S5 the held set has EVERY row of both beacon collections, mapped with the ports\' own AAD; a row that cannot be mapped or parsed is malformed, and a malformed record refuses', () => {
-  assert.match(heldSetBody, /for \(const prefix of beaconRowPrefixes\(fingerprint\)\) \{/, 'both collections are enumerated');
-  assert.match(heldSetBody, /for \(const key of await txKeysWithPrefix\('settings', prefix\)\) \{/, 'EVERY key of the collection (no slice, no first-only)');
-  assert.match(heldSetBody, /const aad = beaconRowAad\(fingerprint, key\);/, 'the AAD comes from the ports\' one definition');
-  assert.match(heldSetBody, /const form: HeldForm = aad === null \? 'malformed' : sealedPayloadForm\(payload\);/, 'an unmappable row is malformed, and so is one whose payload is not in the current shape');
-  assert.match(heldSetBody, /kind: 'beacon', keySource: 'settings-salt', form, open:/, 'a beacon row has no legacy form: it is encrypted or malformed, never skipped');
-  assert.match(heldSetBody, /decryptContactRecord\(k, aad!, fingerprint,/, 'each row is opened with its own AAD');
-  assert.match(heldSetBody, /sealed\.recordId === ATREST_CODES_RECORD_ID \|\| sealed\.recordId === ATREST_GATE_RECORD_ID/, 'only the two invite rows may be row-local');
+  for (const n of ['beacon-pair-rows', 'beacon-latch-rows']) {
+    assert.equal(STORED_THINGS.find((t) => t.name === n)?.held, 'member', `${n}: in the walk`);
+    assert.ok(heldLines.includes(`{ name: '${n}', opens: 'payload', kind: 'beacon', json: true, aad: beaconRowAad }`), `${n}: the AAD comes from the ports' one definition, and it has no legacy form`);
+  }
+  assert.match(rowsBody, /for \(const key of start === null \? \[\] : await txKeysWithPrefix\('settings', start\)\) \{/, 'EVERY key of a collection (no slice, no first-only)');
+  assert.match(heldSetBody, /for \(const \{ key, row \} of await storedRowsOf\(thing, fingerprint\)\) held\.push\(heldRecordOf\(line, thing, fingerprint, key, row\)\);/, 'every row is a member');
+  assert.match(recordBody, /const form: HeldForm = aad === null \? 'malformed' : sealedPayloadForm\(payload\);/, 'an unmappable row is malformed, and so is one whose payload is not in the current shape');
+  assert.match(recordBody, /decryptContactRecord\(k, aad!, fingerprint,/, 'each row is opened with its own AAD');
+  assert.deepEqual(STORED_THINGS.filter((t) => t.held === 'row-local').map((t) => t.name).sort(), ['atrest-codes', 'atrest-gate', 'gate-document-rows'], 'only the invite rows may be row-local');
   assert.match(openLoopBody, /if \(rec\.form !== 'encrypted'\) return false;[\s\S]*?if \(rec\.form === 'legacy' \|\| rec\.rowLocal === true\) continue;\s*if \(!\(await opens\(rec\)\)\) \{[\s\S]{0,120}return \{ every: false,/, 'a malformed non-row-local record refuses the restore');
   assert.match(openLoopBody, /for \(const rec of held\) \{[\s\S]*?if \(!\(await opens\(rec\)\)\) \{/, 'EVERY member is opened (not one per collection)');
 });
 
 test('S5b the held set has EVERY identity hold row, mapped with the store\'s own AAD; a row that cannot be mapped or parsed is malformed; the snapshot has their place; exportAll never names them', () => {
-  assert.match(heldSetBody, /for \(const key of await txKeysWithPrefix\('settings', holdRowPrefix\(fingerprint\)\)\) \{/, 'EVERY key of the collection');
-  assert.match(heldSetBody, /const holdAad = holdRowAad\(fingerprint, key\);/, 'the AAD comes from the store\'s one definition');
-  assert.match(heldSetBody, /const form: HeldForm = holdAad === null \? 'malformed' : sealedPayloadForm\(payload\);/, 'an unmappable row is malformed, and so is one whose payload is not in the current shape');
-  assert.match(heldSetBody, /kind: 'hold', keySource: 'settings-salt', form, open:/, 'a hold row has no legacy form and is never row-local');
-  assert.match(heldSetBody, /decryptContactRecord\(k, holdAad!, fingerprint,/, 'each row is opened with its own AAD');
-  const snap = fnBody('export async function snapshotOwnerRows');
-  assert.match(snap, /\(await txKeysWithPrefix\('settings', holdRowPrefix\(fingerprint\)\)\)\.slice\(\)\.sort\(\)/, 'every hold row key, sorted');
-  assert.match(snap, /await put\('identity-hold-rows', holdRows\);/, 'one entry for the collection');
+  const entry = STORED_THINGS.find((t) => t.name === 'identity-hold-rows');
+  assert.equal(entry?.held, 'member', 'every row of the collection counts, and is never row-local');
+  assert.ok(heldLines.includes("{ name: 'identity-hold-rows', opens: 'payload', kind: 'hold', json: true, aad: holdRowAad }"), 'the AAD comes from the store\'s one definition, and it has no legacy form');
+  assert.equal(entry?.snapshot, true, 'one place for the collection');
   const ex = store.slice(store.indexOf('export async function exportAll('), store.indexOf('\n}\n', store.indexOf('export async function exportAll(')));
   assert.ok(ex.length > 0, 'exportAll exists');
   assert.doesNotMatch(ex, /identity_hold|IDENTITY_HOLD|identityHold|holdRow|holdIndex|HoldStore|holdSealer/, 'exportAll never names the identity hold rows or their index: device records, not in a plain backup');
@@ -191,9 +198,9 @@ const fnBody = (head: string) => fnOf(head);
 
 test('S7 deviceHoldsOwner is "the held set has a member that is not legacy", the held set counts every owner-sealed settings record and every beacon row, and NOT the contact manifest (stated in its definition)', () => {
   assert.match(fnBody('export async function deviceHoldsOwner'), /return \(await readHeldSet\(fingerprint\)\)\.some\(\(r\) => r\.form !== 'legacy' && r\.rowLocal !== true\);/, 'holding = the held set has a member that is not legacy');
-  assert.match(heldSetBody, /for \(const sealed of OWNER_SEALED_SETTINGS\) \{\s*const row = await txGet<[^\n]*>\('settings', sealed\.settingKey\(fingerprint\)\);\s*if \(!row\) continue;/, 'every listed record');
-  assert.match(heldSetBody, /for \(const prefix of beaconRowPrefixes\(fingerprint\)\)/, 'every beacon pair and latch row');
-  assert.doesNotMatch(heldSetBody + fnBody('export async function deviceHoldsOwner'), /contactManifestSettingKey|contact_manifest/, 'the manifest holds nothing that can be opened: counting it would refuse every restore on such a device');
+  for (const l of listed) assert.ok(heldNames.includes(l.name), `${l.name}: every listed record`);
+  for (const n of ['beacon-pair-rows', 'beacon-latch-rows']) assert.ok(heldNames.includes(n), n);
+  notHeld(/^contact-manifest$/, 1, 'the manifest holds nothing that can be opened: counting it would refuse every restore on such a device');
   assert.match(store, /NOT a member: the contact book manifest/, 'the exclusion is stated in the definition');
 });
 
@@ -211,10 +218,10 @@ test('S9 the passphrase check and the open session iterate the SAME held set, so
 
 test('S8 the snapshot has one entry per beacon collection: the count and the digest of the key-sorted key + value rows', () => {
   const b = fnBody('export async function snapshotOwnerRows');
-  assert.match(b, /beaconRowPrefixes\(fingerprint\)/, 'the prefixes come from the ports\' one definition');
-  assert.match(b, /\['beacon-pair-rows', pairPrefix\], \['beacon-latch-rows', latchPrefix\]/, 'one entry per collection');
-  assert.match(b, /\(await txKeysWithPrefix\('settings', prefix\)\)\.slice\(\)\.sort\(\)/, 'every key, sorted (a digest that does not depend on the order IndexedDB returns them)');
-  assert.match(b, /rows\.push\(\{ key, value: \(await txGet<\{ value\?: unknown \}>\('settings', key\)\)\?\.value \}\);\s*await put\(place, rows\);/, 'each row contributes its key and its value');
+  for (const n of ['beacon-pair-rows', 'beacon-latch-rows']) assert.equal(STORED_THINGS.find((t) => t.name === n)?.snapshot, true, `${n}: a place of its own`);
+  assert.match(fnBody('function familyPrefixOf('), /const own = beaconRowPrefixes\(fingerprint\);/, 'the prefixes are the ports\' one definition');
+  assert.match(b, /\.sort\(\(a, b\) => \(family \? \(a\.key < b\.key \? -1 : a\.key > b\.key \? 1 : 0\)/, 'every key, sorted (a digest that does not depend on the order IndexedDB returns them)');
+  assert.match(b, /family \? rows\.map\(\(\{ key, row \}\) => \(\{ key, value: row\.value \}\)\)/, 'each row contributes its key and its value');
 });
 
 // ---- the form of every held record is decided POSITIVELY: encrypted, legacy, or malformed ----
@@ -242,7 +249,7 @@ test('S11 a contact row is legacy ONLY when it has no enc_version AND the plaint
   assert.match(contactForm, /if \(r\.enc_version === CONTACT_ENC_VERSION\) return typeof r\.iv === 'string' && typeof r\.ciphertext === 'string' \? 'encrypted' : 'malformed';/, 'the current version without iv or ciphertext is malformed (it was skipped as legacy)');
   assert.match(contactForm, /if \(r\.enc_version !== undefined\) return 'malformed';/, 'another enc_version is malformed');
   assert.match(contactForm, /\['fingerprint', 'name', 'email', 'public_key'\]\.every\(\(f\) => typeof r\[f\] === 'string'\) \? 'legacy' : 'malformed'/, 'no enc_version: legacy only with the plaintext fields');
-  assert.doesNotMatch(heldSetBody, /enc_version && /, 'no truthiness test on enc_version decides the form any more');
+  assert.doesNotMatch(heldSetBody + recordBody, /enc_version && /, 'no truthiness test on enc_version decides the form any more');
 });
 
 test('S12 a sealed payload (settings record or beacon row) has no legacy form: encrypted, or malformed (a missing field or an enc_version that is not the current one)', () => {

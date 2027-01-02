@@ -180,7 +180,7 @@ test('who reads contact rows directly is a closed list: a new reader must ask wh
     'listReadableContacts', // the book screens' read: asks rowsInUse like getAllContacts; skips a row that doesn't open, never writes it
     'freeIndexFor', // asks who holds an index value; of this owner's rows it changes only those in use, and only their index
     'migrateAndVerifyContactsOnUnlock', 'migratePerContactPrivacyOnUnlock', 'purgeAffirmWireMutualTaintOnUnlock', 'planIndexMigration', // sealed rows only
-    'ownersVerifiedBySession', 'pieceRefusalCause', 'finishAfterSeal', 'readHeldSet', 'snapshotOwnerRows', // ask what the device holds and whose it is; no contact leaves them
+    'ownersVerifiedBySession', 'pieceRefusalCause', 'finishAfterSeal', 'storedRowsOf', // ask what the device holds and whose it is; no contact leaves them
   ].sort());
   // Nobody opens the store past those helpers, in any file. The one that does writes what planIndexMigration planned: sealed rows only.
   const raw: string[] = []; let files = 0;
