@@ -57,8 +57,8 @@ test('X1 exportAll never names the settings store or OWNER_SEALED_SETTINGS, and 
 test('X2 exportAll calls only a CLOSED list of functions: a new call is a new thing the plaintext backup carries', () => {
   const allowed = [
     'Date', 'Error', 'catch', 'exportAll', 'getAllContacts', 'if', 'loadDeviceMailbox', 'loadIdentity', 'loadKey', 'loadPQKeys', 'loadShards', 'loadVault', 'readDeliveryDefault', 'serializeMailboxKeypair',
-    // The recovery envelope again (the same row loadVault reads), its refusal, and two questions about the identity.
-    'readEnvelopeHere', 'BackupWithoutEnvelope', 'madeFromWords', 'marksSecret',
+    // A refusal, and two questions about the identity.
+    'KeysInNoFile', 'madeFromWords', 'marksSecret',
   ];
   const calls = callsOf(exportAllBody());
   assert.ok(calls.length >= 8, 'the call list was really read');

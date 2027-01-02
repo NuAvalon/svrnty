@@ -48,7 +48,8 @@ import { createKnowSessionStore, type KnowKV, type KnowSealer, type KnowRecord, 
 import { createSealedKnowTableStore, type KnowTableStore } from '../trust/know-table-store';
 import { KNOW_VIEWER_COUNT_FAMILY, createSealedKnowViewerStore, knowViewerCleanRow, knowViewerClearPass, knowViewerLeave, knowViewerPassStart, knowViewerRowKeys, knowViewerSendRows, type KnowViewerLeaveDeps, type KnowViewerSend, type KnowViewerStore } from '../trust/know-viewer-store';
 import { madeFromWords, marksSecret, withKeysFrom, type KeysFrom } from './keys-from';
-import { BackupWithoutEnvelope, isKeyVaultLike } from '../crypto/recovery-envelope';
+import { FILE_KEY_LEN } from '../crypto/file-key';
+import { BackupWithoutEnvelope, BackupWithoutFileKey, isKeyVaultLike, KeysInNoFile } from '../crypto/recovery-envelope';
 import type { KeyVault } from '../crypto/recovery';
 import type { KnowViewerRow } from '../trust/know-viewer-plan';
 import { KNOW_LAP_AAD, KNOW_LAP_FAMILY, KNOW_OWED_AAD, KNOW_OWED_FAMILY, knowInputOwner, lapBody, owedBody, parseLap, parseOwed, type KnowLap, type KnowOwed } from '../trust/know-owed';
@@ -5760,6 +5761,11 @@ const IDENTITY_HOLD_INDEX_RECORD_ID = 'hold:identity-index'; // reserved AAD id 
 function identityHoldIndexSettingKey(ownerFingerprint: string): string {
   return holdIndexKey(ownerFingerprint);
 }
+// W, the key that locks this identity's backup files (crypto/file-key.ts). It opens every backup the identity ever made, without the password: in NO export, NO backup.
+const FILE_KEY_RECORD_ID = 'backup:file-key'; // reserved AAD id (contacts use random UUIDs, never this)
+function fileKeySettingKey(ownerFingerprint: string): string {
+  return `file_key:${ownerFingerprint}`;
+}
 export const OWNER_SEALED_SETTINGS: ReadonlyArray<{ name: string; recordId: string; settingKey: (ownerFingerprint: string) => string }> = [
   { name: 'install', recordId: INSTALL_RECORD_ID, settingKey: installSettingKey },
   { name: 'suppression', recordId: SUPPRESSION_RECORD_ID, settingKey: suppressionSettingKey },
@@ -5792,7 +5798,34 @@ export const OWNER_SEALED_SETTINGS: ReadonlyArray<{ name: string; recordId: stri
   { name: 'atrest-gate', recordId: ATREST_GATE_RECORD_ID, settingKey: atrestGateSettingKey },
   { name: 'identity-hold-index', recordId: IDENTITY_HOLD_INDEX_RECORD_ID, settingKey: identityHoldIndexSettingKey },
   { name: 'open-invites', recordId: OPEN_INVITES_RECORD_ID, settingKey: openInvitesSettingKey },
+  { name: 'file-key', recordId: FILE_KEY_RECORD_ID, settingKey: fileKeySettingKey },
 ];
+
+const parseFileKey = (x: unknown): string | null => (typeof x === 'string' && /^[0-9a-f]{64}$/.test(x) ? x : null);
+
+/**
+ * Keep W, sealed. Only a sign-up and a restore by the words can make it, and the same words and second secret always make the same one, so writing it again
+ * repairs a damaged row. Fail-closed when locked. The caller wipes what it handed in.
+ */
+export async function storeFileKey(ownerFingerprint: string, fileKey: Uint8Array): Promise<void> {
+  if (!_sessionKey) throw new Error('Session locked — refusing to store the file key unencrypted (fail-closed)');
+  if (!(fileKey instanceof Uint8Array) || fileKey.length !== FILE_KEY_LEN) throw new TypeError(`Expected a file key of exactly ${FILE_KEY_LEN} bytes`);
+  const snap = sealSnapshot();
+  const payload = await encryptContactRecord(snap.key, FILE_KEY_RECORD_ID, ownerFingerprint, bytesToHex(fileKey));
+  await txPut('settings', { key: fileKeySettingKey(ownerFingerprint), value: payload }, { snap });
+}
+
+/**
+ * W, or null when none is here. It THROWS when that can't be told, never read as "none": BackupWithoutFileKey for a row that is here and doesn't open with the
+ * session open, and another error for a locked session or a failed read, which pass by themselves. The caller wipes it.
+ */
+export async function loadFileKey(ownerFingerprint: string): Promise<Uint8Array | null> {
+  const row = await txGet<SealedRow>('settings', fileKeySettingKey(ownerFingerprint));
+  const read = await decodeSealed(row, ownerFingerprint, FILE_KEY_RECORD_ID, parseFileKey);
+  if (!_sessionKey) throw new Error('Session locked: the file key cannot be read');
+  if (read.state === 'unreadable') throw new BackupWithoutFileKey();
+  return read.state === 'ok' ? hexToBytes(read.value) : null;
+}
 
 export async function listIdentities(): Promise<IdentityRecord[]> {
   return txGetAll('identities');
@@ -9120,6 +9153,19 @@ export interface SovereignBackup {
   contacts: ContactRecord[];
 }
 
+/**
+ * What locks the backup file of an identity whose keys need the second secret: the recovery envelope and W. null = another kind of identity, whose file is as before.
+ * Without the envelope the recovery words could never bring it back from the file, and without W the file has no lock: no file, then. The caller wipes `fileKey`.
+ */
+export async function readFileLockParts(fingerprint: string): Promise<{ envelope: KeyVault; fileKey: Uint8Array } | null> {
+  if (!marksSecret(await loadIdentity(fingerprint))) return null;
+  const envelope = await readEnvelopeHere(fingerprint);
+  if (!envelope) throw new BackupWithoutEnvelope();
+  const fileKey = await loadFileKey(fingerprint);
+  if (!fileKey) throw new BackupWithoutFileKey();
+  return { envelope, fileKey };
+}
+
 export async function exportAll(fingerprint: string, includePrivateKeys: boolean = false, book?: 'defer-book'): Promise<SovereignBackup> {
   const identity = await loadIdentity(fingerprint);
   if (!identity) throw new Error('Identity not found');
@@ -9135,16 +9181,11 @@ export async function exportAll(fingerprint: string, includePrivateKeys: boolean
   if (delivery.state === 'ok') backup.delivery_receipts_default = delivery.rec.value;
 
   if (includePrivateKeys) {
+    // The one way out for this kind of identity is the locked file without keys (vault-v5.ts), made by the vault export.
+    if (marksSecret(identity)) throw new KeysInNoFile();
     backup.keys = await loadKey(fingerprint) ?? undefined;
     backup.pq_keys = await loadPQKeys(fingerprint) ?? undefined;
-    if (marksSecret(identity)) {
-      // Without the envelope the recovery words could never bring this identity back from the file: no file, then.
-      const envelope = await readEnvelopeHere(fingerprint);
-      if (!envelope) throw new BackupWithoutEnvelope();
-      backup.vault = envelope;
-    } else {
-      backup.vault = await loadVault(fingerprint) ?? undefined;
-    }
+    backup.vault = await loadVault(fingerprint) ?? undefined;
     if (!madeFromWords(identity) && backup.vault?.shamir?.threshold !== 0) {
       const shards = await loadShards(fingerprint);
       if (shards) backup.shards = shards;

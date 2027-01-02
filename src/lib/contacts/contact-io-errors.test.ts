@@ -2,6 +2,7 @@
 // The contacts import/export screens show a sentence chosen by a CODE, never an error's own text (copy ledger row 210). These tests pin the constants byte for byte,
 // the code -> sentence map, the password-prompt decision (typed code, before any display text), and that the three dialogs and the contact book no longer render
 // `.message`. The dialogs are checked as source (the repo has no component renderer); the behaviour is in the pure module.
+import { KeysInNoFile } from '@/lib/crypto/recovery-envelope';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
@@ -22,6 +23,10 @@ const handler = (src: string, name: string): string => { const a = src.indexOf(`
 const HOSTILE = 'x"\n‮decrypt password <b>';
 const hostile = () => new Error(HOSTILE);
 const shown = (s: string) => assert.ok(!s.includes('‮') && !s.includes('decrypt') && !s.includes('<b>') && !s.includes('"') && !s.includes('\n'), `thrower text on screen: ${JSON.stringify(s)}`);
+
+test('a key file for an identity whose keys go into no file: its own sentence, byte for byte', () => {
+  assert.equal(keyExportFailureMessage(new KeysInNoFile()), "This identity's keys can't be downloaded: no file this app makes holds them. To move it to another phone, use your recovery words and your backup file.");
+});
 
 test('C1 the sentences are the copy owner\'s words, byte for byte (ledger row 210), and the short-password sentence is the one the dialog threw before', () => {
   assert.equal(CONTACT_IO_MESSAGES.importUnknown, 'The import stopped; some contacts may have been added. Check your contacts before you try again.');

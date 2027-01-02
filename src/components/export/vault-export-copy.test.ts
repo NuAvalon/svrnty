@@ -5,8 +5,8 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { VAULT_EXPORT_FAILED, VAULT_EXPORT_NO_ENVELOPE, vaultExportFailureMessage } from './vault-export-copy';
-import { BackupWithoutEnvelope } from '@/lib/crypto/recovery-envelope';
+import { KEYLESS_EXPORT, VAULT_EXPORT_FAILED, VAULT_EXPORT_NO_ENVELOPE, VAULT_EXPORT_NO_FILE_KEY, vaultExportFailureMessage } from './vault-export-copy';
+import { BackupWithoutEnvelope, BackupWithoutFileKey } from '@/lib/crypto/recovery-envelope';
 import { DB_UPGRADE_BLOCKED_MESSAGE, DbUpgradeBlocked } from '@/lib/db-upgrade-blocked';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
@@ -44,6 +44,12 @@ test('VE3b no readable recovery envelope: its own sentence, not logged as an unk
   assert.equal(VAULT_EXPORT_NO_ENVELOPE, "No backup was made. The part your recovery words open is missing or damaged on this phone, and without it a backup couldn't bring this identity back with your words.");
 });
 
+test('VE3c the envelope is here and the file key is not: a sentence of its own, not logged as an unknown failure', () => {
+  const r = quiet(() => vaultExportFailureMessage(new BackupWithoutFileKey()));
+  assert.deepEqual([r.out, r.logged], [VAULT_EXPORT_NO_FILE_KEY, []]);
+  assert.equal(VAULT_EXPORT_NO_FILE_KEY, "No backup was made. The key on this phone that locks your backups is missing or damaged; your identity itself still works. Trying again won't help. Typing your recovery words on this phone repairs it.");
+});
+
 test('VE4 an unknown failure is logged ONCE and by class and code only: exactly the tag, never the error object or its message', () => {
   class Coded extends Error { code = 'x-code'; }
   // The logged arguments are pinned EXACTLY. (JSON.stringify of an Error is "{}", so a text search cannot tell whether an error object was logged; the exact arguments can.)
@@ -51,6 +57,32 @@ test('VE4 an unknown failure is logged ONCE and by class and code only: exactly 
     const { logged } = quiet(() => vaultExportFailureMessage(err));
     assert.deepEqual(logged, [['Vault export failed:', tag]]);
   }
+});
+
+test('VE6 the file without keys: the copy owner\'s four lines byte for byte, each beside the line it replaces, and the kind is known before they show', () => {
+  assert.deepEqual(KEYLESS_EXPORT, {
+    before: "Choose a password for this backup (12+ characters). The file holds your contacts and trust, not your keys.",
+    sealed: "Encryption uses Argon2id · AES-256-GCM. The file opens with this password or with your recovery words: anyone who has the file and either one can read your contacts and trust in it.",
+    after: "Store the .svrnty file somewhere safe. On a new phone you'll need it and your recovery words.",
+    done: "Your encrypted backup downloaded. Keep this file and your recovery words somewhere you'll still have them: a new phone needs both.",
+  });
+  const c = dialog().replace(/\s+/g, ' ');
+  for (const [name, old] of [['after', "'Store the .svrnty file somewhere safe. Restore needs"], ['before', "'Choose an encryption password (12+ characters). This protects keys"], ['sealed', '<> Encryption uses the fleet vault packer'], ['done', '<> Your encrypted vault downloaded.']]) {
+    assert.ok(c.includes(`keyless ? KEYLESS_EXPORT.${name} : ${old}`), name);
+  }
+  assert.ok(c.includes('onAuthenticated={() => void toPassphrase()}'));
+  assert.equal(c.split("setStep('passphrase')").length - 1, 1, 'one way to the password step');
+  assert.ok(c.includes("if (round.current !== mine) return; if (failure !== null) { showFailure(failure); setStep('unread'); return; } setKeyless(kind); setStep('passphrase');"), 'closed while the kind was read: the next opening starts at the unlock question');
+  assert.ok(c.includes('const reset = () => { round.current++;'));
+});
+
+test('VE7 a kind that could not be read is never taken for "the file holds keys": no identity counts as a failed read, and that step shows no line about the file', () => {
+  const c = dialog().replace(/\s+/g, ' ');
+  const look = c.slice(c.indexOf('const toPassphrase = async'), c.indexOf('const handleClose ='));
+  assert.ok(look.includes("if (!identity) throw new Error('No usable identity record to back up'); kind = marksSecret(identity); } catch (err) { failure = err; }"));
+  assert.doesNotMatch(look, /\.catch\(/, 'no failure is turned into an answer');
+  assert.ok(c.includes("step === 'unread' ? null : keyless ? KEYLESS_EXPORT.before"));
+  assert.ok(c.includes("{step === 'passphrase' && ("), 'the password fields and every notice belong to the password step alone');
 });
 
 test('VE5 THE DIALOG asks the helper once, reads no error text, and the old fallback is gone', () => {

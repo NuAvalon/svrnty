@@ -6,7 +6,7 @@
 import { errorTag } from '@/lib/error-tag';
 import { dbUpgradeBlockedMessage } from '@/lib/db-upgrade-blocked';
 import { BlocksIncompleteError } from '@/lib/trust/block-latch';
-import { BackupWithoutEnvelope } from '@/lib/crypto/recovery-envelope';
+import { BackupWithoutEnvelope, BackupWithoutFileKey } from '@/lib/crypto/recovery-envelope';
 import { keyRefusalLine } from '@/lib/identity/key-epoch-copy';
 
 export const VAULT_EXPORT_FAILED = "The vault export didn't finish. Try again.";
@@ -28,10 +28,25 @@ export const VAULT_EXPORT_BLOCKS_REFUSED = "We couldn't add your list of blocked
 /** Refused because the keys need what only the recovery envelope holds, and it is missing or damaged here (BackupWithoutEnvelope, before any file is made). Reviewed copy: do not reword it here. */
 export const VAULT_EXPORT_NO_ENVELOPE = "No backup was made. The part your recovery words open is missing or damaged on this phone, and without it a backup couldn't bring this identity back with your words.";
 
+/** The envelope is here, the key that locks the backup is missing or damaged (BackupWithoutFileKey, before any file is made). Reviewed copy: do not reword it here. */
+export const VAULT_EXPORT_NO_FILE_KEY = "No backup was made. The key on this phone that locks your backups is missing or damaged; your identity itself still works. Trying again won't help. Typing your recovery words on this phone repairs it.";
+
+/**
+ * The lines of the export screen for an identity whose keys come from the recovery words and a second secret: its file holds no key, and a new phone needs the words
+ * AND the file. Everybody else keeps the lines in the dialog. Reviewed copy: do not reword it here.
+ */
+export const KEYLESS_EXPORT = Object.freeze({
+  before: "Choose a password for this backup (12+ characters). The file holds your contacts and trust, not your keys.",
+  sealed: "Encryption uses Argon2id · AES-256-GCM. The file opens with this password or with your recovery words: anyone who has the file and either one can read your contacts and trust in it.",
+  after: "Store the .svrnty file somewhere safe. On a new phone you'll need it and your recovery words.",
+  done: "Your encrypted backup downloaded. Keep this file and your recovery words somewhere you'll still have them: a new phone needs both.",
+});
+
 /** The sentence for a failed vault export: the blocked-upgrade sentence for that coded stop, else the fixed one (the real error is logged by tag only). */
 export function vaultExportFailureMessage(err: unknown): string {
   if (err instanceof BlocksIncompleteError) return VAULT_EXPORT_BLOCKS_REFUSED; // an expected, named refusal: not logged as an unknown failure
   if (err instanceof BackupWithoutEnvelope) return VAULT_EXPORT_NO_ENVELOPE;
+  if (err instanceof BackupWithoutFileKey) return VAULT_EXPORT_NO_FILE_KEY;
   const refused = keyRefusalLine(err, 'export'); // refused before any file is made
   if (refused !== null) return refused;
   const blocked = dbUpgradeBlockedMessage(err);

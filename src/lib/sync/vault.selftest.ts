@@ -315,7 +315,7 @@ async function main(): Promise<void> {
   const recText = new TextDecoder().decode(splitFile(packed4).recovery);
   assert(!recText.includes('Ada Lovelace'), 'recovery envelope does NOT leak name');
   assert(!recText.includes(SAFE_WORD), 'recovery envelope does NOT leak safe word');
-  assert(!recText.includes(bundle.classical_private_key), 'recovery envelope does NOT leak plaintext private key');
+  assert(!recText.includes(bundle.classical_private_key!), 'recovery envelope does NOT leak plaintext private key');
   assert(!recText.includes('FEEDFACE'), 'recovery envelope does NOT leak fingerprint');
 
   // 10. MIGRATION — an existing v3 file still opens by passphrase; extract refuses it.

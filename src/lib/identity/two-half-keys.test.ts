@@ -20,6 +20,9 @@ import { deriveDeviceMailboxKeypair } from '../crypto/mailbox-keys';
 import { mailboxPublicOf } from './device-mailbox';
 import { createKeyVault, decryptVault, seedPhraseToMasterSecret, type KeyVault, type PrivateKeyBundle } from '../crypto/recovery';
 import { vaultSecretField, vaultSecretOf } from '../crypto/vault-secret';
+import { fileKeyFromMasterSecret } from '../crypto/file-key';
+import { KeysInNoFile } from '../crypto/recovery-envelope';
+import { decryptKey, readPrivateKey } from 'openpgp';
 import { createVaultContents, packVault } from '../sync/vault';
 import { NeedsBackupFile, restoreIdentityFromSeed, restoreIdentityFromSeedVault } from '../../components/recovery/seedVaultRestore';
 
@@ -57,6 +60,8 @@ test('T5 sign-up with both halves, then words + file on a clean device: the same
   assert.equal(s.length, 32);
   assert.notEqual(deriveIdentityKeyMaterial(masterOf(words), 0).fingerprint, fp, 'the words alone make other keys');
   assert.equal(deriveIdentityKeyMaterial(masterOf(words), 0, s).fingerprint, fp);
+  const fileKey = fileKeyFromMasterSecret(masterOf(words), s);
+  assert.deepEqual(await store.loadFileKey(fp), fileKey);
   const before = { root: await rootHeld(fp), box: (await store.getMyDeviceMailbox(fp))!.fp, pub: (await store.loadIdentity(fp)).device_mailbox };
   assert.deepEqual(before.root, { generation: 0, root: hex(mailboxRootFromMasterSecret(masterOf(words), 0, s)) });
   assert.deepEqual(before.pub, mailboxPublicOf(deriveDeviceMailboxKeypair(masterOf(words), 0, s)));
@@ -72,7 +77,12 @@ test('T5 sign-up with both halves, then words + file on a clean device: the same
   const back = await store.ownDocument(fp);
   assert.ok(typeof back === 'object');
   assert.deepEqual([back.did, back.stateHash], [doc.did, doc.stateHash]);
-  assert.deepEqual(vaultSecretOf(await bundleOf((await store.exportAll(fp, true)).vault as KeyVault, words)), s, 'and the next backup holds it again');
+  const key = (await store.loadKey(fp))!;
+  assert.ok((await decryptKey({ privateKey: await readPrivateKey({ armoredKey: key.privateKey }), passphrase: key.passphrase })).isDecrypted(), 'the key made again opens');
+  assert.equal((await store.loadPQKeys(fp)).kem.publicKey, contents.identity.post_quantum!.kem_public_key);
+  const next = (await store.readFileLockParts(fp))!;
+  assert.deepEqual(next.fileKey, fileKey, 'the next backup gets the same lock');
+  assert.deepEqual(vaultSecretOf(await bundleOf(next.envelope, words)), s, 'and holds the second secret again');
 });
 
 test('T12 the same words with two second secrets: two fingerprints, one id', async (t) => {
@@ -113,7 +123,7 @@ test('T6 the opened envelope decides what the keys are made from: a planted mark
   const good = await bundleOf(vault, words);
   const field = good.vault_secret!;
   const bad: Record<string, [unknown, string]> = {
-    missing: [undefined, 'seed-backup-identity-mismatch'],
+    missing: [undefined, 'vault-recovery-unreadable'], // neither keys nor a second secret in it
     null: [null, 'vault-recovery-unreadable'],
     empty: ['', 'vault-recovery-unreadable'],
     short: [btoa('x'.repeat(31)), 'vault-recovery-unreadable'],
@@ -130,6 +140,57 @@ test('T6 the opened envelope decides what the keys are made from: a planted mark
     await assert.rejects(restoreIdentityFromSeedVault(file, words, password, 'lost_locked'), { code }, what);
     assert.deepEqual(await everyRow(), before, `${what}: nothing written`);
   }
+});
+
+test('T6 the claim is the envelope\'s own: another fingerprint in it, none, or another public key stops the restore before any write, though the words and the second secret are right', async () => {
+  const { fp, words, vault } = await setup(two);
+  const good = await bundleOf(vault, words);
+  await reset();
+  const before = await everyRow();
+  const other = Buffer.from(good.pq_signing_public_key!, 'base64');
+  other[9] ^= 1;
+  for (const [what, change] of Object.entries({
+    'another fingerprint': { identity_fingerprint: 'ab'.repeat(32) }, 'no fingerprint': { identity_fingerprint: undefined }, 'another public key': { pq_signing_public_key: other.toString('base64') },
+  })) {
+    const file = await fileWith(await reseal({ ...good, ...change }, words, fp));
+    await assert.rejects(restoreIdentityFromSeedVault(file, words, password, 'lost_locked'), Error, what);
+    assert.deepEqual(await everyRow(), before, `${what}: nothing written`);
+  }
+});
+
+test('the file key is written last, at the sign-up and in the restore: stopped at any write before it, it isn\'t there, and the same restore again completes it', async (t) => {
+  const { fp, words, vault } = await setup(two);
+  const file = await fileWith(vault);
+  const isFileKey = (v: unknown) => String((v as { key?: unknown } | null)?.key).startsWith('file_key:');
+  /** The order of the writes, and a stop at the n-th. */
+  const watched = async (stopAt: number, run: () => Promise<unknown>) => {
+    const order: string[] = [];
+    const mocks = (['put', 'add'] as const).map((name) => {
+      const real = IDBObjectStore.prototype[name];
+      return t.mock.method(IDBObjectStore.prototype, name, function (this: IDBObjectStore, ...a: [unknown, IDBValidKey?]) {
+        order.push(isFileKey(a[0]) ? 'file key' : this.name);
+        if (order.length === stopAt) throw new Error('stopped here');
+        return real.apply(this, a);
+      });
+    });
+    try { await run(); } finally { for (const m of mocks) m.mock.restore(); }
+    return order;
+  };
+  for (const [what, run] of Object.entries({ 'the sign-up': two, 'the restore': () => restoreIdentityFromSeedVault(file, words, password, 'lost_locked') })) {
+    await reset();
+    const order = await watched(0, run);
+    const at = order.indexOf('file key');
+    assert.equal(order.lastIndexOf('file key'), at, `${what}: written once`);
+    for (const name of ['mailbox_auth', 'keys', 'pq_keys', 'vaults', 'identities', 'device_mailbox']) assert.ok(order.includes(name) && order.lastIndexOf(name) < at, `${what}: ${name} before it (${order})`);
+    for (const n of [at - 1, at, at + 1]) {
+      await reset();
+      await assert.rejects(watched(n, run));
+      assert.ok(!JSON.stringify((await everyRow()).settings.map((r) => (r as { key: string }).key)).includes('file_key:'), `${what}: stopped at write ${n}`);
+    }
+  }
+  await restoreIdentityFromSeedVault(file, words, password, 'lost_locked');
+  assert.ok(await store.loadFileKey(fp));
+  assert.ok(await store.loadKey(fp));
 });
 
 test('T14 with the words typed the envelope of the file replaces the one here: the words have just opened it', async () => {
@@ -299,7 +360,12 @@ test('T8 the file store makes the same identity as the browser from the same wor
     assert.deepEqual([f.seedPhrase, f.fingerprint, f.identity.device_mailbox], [b.words, b.fp, (await store.loadIdentity(b.fp)).device_mailbox]);
     assert.equal((await bundleOf(f.vault, f.seedPhrase)).vault_secret, (await bundleOf(b.vault, b.words)).vault_secret);
     assert.equal(JSON.parse(await readFile(join(dir, `${f.fingerprint}.json`), 'utf8')).keys_from, WORDS_AND_SECRET);
+    const files = new SoverentityIdentity({ storageDir: dir });
+    assert.equal((await files.loadDevice(f.fingerprint)).file_key, hex((await store.loadFileKey(b.fp))!), 'the same file key too');
+    await assert.rejects(files.exportIdentity(f.fingerprint, true), (e) => e instanceof KeysInNoFile);
     const plain = await new SoverentityIdentity({ storageDir: dir }).generateIdentity(USER);
+    assert.equal((await files.loadDevice(plain.fingerprint)).file_key, undefined);
+    assert.ok((await files.exportIdentity(plain.fingerprint, true)).private_key);
     assert.equal(marksSecret(JSON.parse(await readFile(join(dir, `${plain.fingerprint}.json`), 'utf8'))), false);
     const secret = (await bundleOf(f.vault, f.seedPhrase)).vault_secret!;
     for (const name of await readdir(dir)) assert.ok(!(await readFile(join(dir, name), 'utf8')).includes(secret), name);

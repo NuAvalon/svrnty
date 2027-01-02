@@ -18,9 +18,12 @@ import { Textarea } from '@/components/ui/textarea';
 import {
   getAllContacts,
   addContactFromFile,
+  loadIdentity,
   loadKey,
   loadPQKeys,
 } from '@/lib/identity/client-store';
+import { marksSecret } from '@/lib/identity/keys-from';
+import { KeysInNoFile } from '@/lib/crypto/recovery-envelope';
 import { contactsEncryptedExportFilename } from '@/components/export/contacts-export-name';
 import { ownFileBook, ownFileNote } from '@/lib/contacts/own-file-export';
 import { sealWithPassword, openWithPassword, LEGACY_PASSWORD_METHOD_NOTICE, MIN_EXPORT_PASSWORD_LENGTH } from '@/lib/crypto/password-envelope';
@@ -289,6 +292,7 @@ export function PrivateKeyExportDialog({
       setLoading(true);
       setError(null);
 
+      if (marksSecret(await loadIdentity(identityFingerprint))) throw new KeysInNoFile();
       // Read key from IndexedDB
       const keyData = await loadKey(identityFingerprint);
       if (!keyData) throw new ContactIoRefused('private-key-missing');

@@ -8,7 +8,7 @@ import { readFileSync } from 'node:fs';
 import * as store from './client-store';
 import { WORDS_AND_SECRET } from './keys-from';
 import { mintFixtureOwner, type FixtureOwner } from './owner-keys-test-fixture';
-import { BackupWithoutEnvelope, isKeyVaultLike } from '../crypto/recovery-envelope';
+import { BackupWithoutEnvelope, BackupWithoutFileKey, isKeyVaultLike } from '../crypto/recovery-envelope';
 import { RESTORE_MESSAGES } from './restore-errors';
 import { createShards, generateMasterSecret } from '../crypto/recovery';
 
@@ -60,18 +60,23 @@ test('T13 words and a secret: no envelope here = no backup, whatever is wrong wi
   const o = await owner(WORDS_AND_SECRET);
   for (const [what, make] of Object.entries(none)) {
     await make(o.fingerprint);
-    await assert.rejects(store.exportAll(o.fingerprint, true), (e) => e instanceof BackupWithoutEnvelope, what);
-    await assert.rejects(store.exportAll(o.fingerprint, true, 'defer-book'), (e) => e instanceof BackupWithoutEnvelope, `${what}, as the dialog asks`);
+    await assert.rejects(store.readFileLockParts(o.fingerprint), (e) => e instanceof BackupWithoutEnvelope, what);
   }
   assert.ok(await store.exportAll(o.fingerprint, false), 'without private keys there is nothing to open: as before');
   await store.storeVault(o.fingerprint, HERE);
-  assert.deepEqual((await store.exportAll(o.fingerprint, true)).vault, HERE);
+  const noKey = (e: unknown) => e instanceof BackupWithoutFileKey;
+  await assert.rejects(store.readFileLockParts(o.fingerprint), noKey, 'the envelope alone: without the file key there is no lock');
+  await damageFileKey(o.fingerprint);
+  await assert.rejects(store.readFileLockParts(o.fingerprint), noKey, 'a file key that does not open is as good as none');
+  await store.storeFileKey(o.fingerprint, new Uint8Array(32).fill(7));
+  assert.deepEqual(await store.readFileLockParts(o.fingerprint), { envelope: HERE, fileKey: new Uint8Array(32).fill(7) });
 });
 
 test('T13 words alone: a backup without an envelope is made as today', async () => {
   const o = await owner('words');
   const b = await store.exportAll(o.fingerprint, true);
   assert.ok(b.keys);
+  assert.equal(await store.readFileLockParts(o.fingerprint), null);
   assert.equal(b.vault, undefined);
 });
 
@@ -79,18 +84,44 @@ test('T13 a failed read or a locked session is its own error, never "no envelope
   const o = await owner(WORDS_AND_SECRET);
   await store.storeVault(o.fingerprint, HERE);
   await failingRead(async () => {
-    await assert.rejects(store.exportAll(o.fingerprint, true), (e) => !(e instanceof BackupWithoutEnvelope));
+    await assert.rejects(store.readFileLockParts(o.fingerprint), (e) => !(e instanceof BackupWithoutEnvelope));
   });
   store.lockSession();
-  await assert.rejects(store.exportAll(o.fingerprint, true), (e) => !(e instanceof BackupWithoutEnvelope));
+  await assert.rejects(store.readFileLockParts(o.fingerprint), (e) => !(e instanceof BackupWithoutEnvelope));
 });
 
+test('T13 the file key: a failed read or a locked session is its own error, never "no file key"; no identity here is not this kind', async () => {
+  const o = await owner(WORDS_AND_SECRET);
+  await store.storeVault(o.fingerprint, HERE);
+  await store.storeFileKey(o.fingerprint, new Uint8Array(32).fill(7));
+  const other = (e: unknown) => !(e instanceof BackupWithoutFileKey) && !(e instanceof BackupWithoutEnvelope);
+  await failingRead(async () => { await assert.rejects(store.readFileLockParts(o.fingerprint), other); }, 'settings');
+  store.lockSession();
+  await assert.rejects(store.loadFileKey(o.fingerprint), other);
+  await store.initSessionKey(PASS);
+  assert.ok(await store.readFileLockParts(o.fingerprint), 'control: both pass by themselves');
+  assert.equal(await store.readFileLockParts('0'.repeat(64)), null);
+  await assert.rejects(store.exportAll('0'.repeat(64), false), /Identity not found/);
+});
+
+/** The sealed file key, with one letter of it changed. */
+async function damageFileKey(fp: string): Promise<void> {
+  await store.storeFileKey(fp, new Uint8Array(32).fill(7));
+  const db = await new Promise<IDBDatabase>((ok) => { const r = indexedDB.open('svrnty'); r.onsuccess = () => ok(r.result); });
+  await new Promise<void>((ok, no) => {
+    const tx = db.transaction('settings', 'readwrite'), s = tx.objectStore('settings'), g = s.get(`file_key:${fp}`);
+    g.onsuccess = () => { const c: string = g.result.value.ciphertext; s.put({ ...g.result, value: { ...g.result.value, ciphertext: (c[0] === 'A' ? 'B' : 'A') + c.slice(1) } }); };
+    tx.oncomplete = () => { db.close(); ok(); };
+    tx.onerror = () => no(tx.error);
+  });
+}
+
 /** The vaults row can't be read while `run` goes on. */
-async function failingRead(run: () => Promise<void>): Promise<void> {
+async function failingRead(run: () => Promise<void>, table = 'vaults'): Promise<void> {
   const get = IDBObjectStore.prototype.get;
   let hit = 0;
   IDBObjectStore.prototype.get = function (this: IDBObjectStore, key: IDBValidKey) {
-    if (this.name === 'vaults') { hit++; throw new DOMException('read failed', 'UnknownError'); }
+    if (this.name === table) { hit++; throw new DOMException('read failed', 'UnknownError'); }
     return get.call(this, key);
   } as typeof get;
   try { await run(); } finally { IDBObjectStore.prototype.get = get; }
@@ -118,7 +149,7 @@ async function lockedAtRead(n: number, run: () => Promise<void>): Promise<number
 test('T13 and T19: the app locks while the envelope is read: no "no envelope", and a restore stops with nothing written', async () => {
   const o = await owner(WORDS_AND_SECRET);
   await store.storeVault(o.fingerprint, HERE);
-  await lockedAtRead(1, async () => { await assert.rejects(store.exportAll(o.fingerprint, true), /Session locked/); });
+  await lockedAtRead(1, async () => { await assert.rejects(store.readFileLockParts(o.fingerprint), /Session locked/); });
   const named = { ...o, identity: { ...o.identity, identity: { ...o.identity.identity, name: 'from the file' } } };
   for (const [road, bring] of Object.entries(roads)) {
     await store.initSessionKey(PASS);

@@ -4,7 +4,7 @@
 // Fleet crypto only: createVaultContents + packVault + downloadVault.
 // ⛔ Does NOT invent KDF/encrypt — packVault is team-owned (v4 dual-envelope).
 
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   Dialog,
   DialogContent,
@@ -21,6 +21,8 @@ import { Download, Eye, EyeOff, RefreshCw, ShieldCheck } from 'lucide-react';
 import { solarEmber as E } from '@/components/recovery/solar-ember';
 import { ExportAuthGate } from './ExportAuthGate';
 import { vaultExportFailureMessage } from './vault-export-copy';
+import { KEYLESS_EXPORT } from './vault-export-copy';
+import { marksSecret } from '@/lib/identity/keys-from';
 import { VAULT_EXPORT_SLOW, VAULT_EXPORT_SLOW_AFTER_MS } from './vault-export-copy';
 import { startSlowNotice } from './slow-notice';
 import { MIN_PASSPHRASE_LENGTH } from '@/lib/crypto/kdf';
@@ -74,7 +76,7 @@ export interface VaultExportDialogProps {
   onDownloaded?: () => void;
 }
 
-type Step = 'auth' | 'passphrase' | 'done';
+type Step = 'auth' | 'unread' | 'passphrase' | 'done'; // unread: this identity's kind couldn't be told, so nothing is asked and no file is made
 
 export function VaultExportDialog({
   open,
@@ -96,11 +98,14 @@ export function VaultExportDialog({
   const [gateLeftOut, setGateLeftOut] = useState(false);
   const [suppressionLeftOut, setSuppressionLeftOut] = useState(false);
   const [refusedBlocks, setRefusedBlocks] = useState(0);
+  const round = useRef(0); // one for each time the dialog was closed
+  const [keyless, setKeyless] = useState(false); // the file of this identity holds no key: other lines are true for it
 
   const match = password === confirm;
   const strongEnough = password.length >= MIN_PASSPHRASE_LENGTH;
 
   const reset = () => {
+    round.current++;
     setStep('auth');
     setPassword('');
     setConfirm('');
@@ -112,8 +117,36 @@ export function VaultExportDialog({
     setOutboundUnreadable(false);
     setLinksLeftOut(false);
     setGateLeftOut(false);
+    setKeyless(false);
     setSuppressionLeftOut(false);
     setRefusedBlocks(0);
+  };
+
+  const showFailure = (err: unknown) => {
+    setError(vaultExportFailureMessage(err));
+  };
+
+  // The kind is known before the next step shows, so nobody reads a line that isn't true for them. A read that fails, or finds no usable identity, is never taken
+  // for "the file holds keys": the next step doesn't come, and the next opening reads again.
+  const toPassphrase = async () => {
+    const mine = round.current;
+    let kind = false;
+    let failure: unknown = null;
+    try {
+      const identity = await (await import('@/lib/identity/client-store')).loadIdentity(fingerprint);
+      if (!identity) throw new Error('No usable identity record to back up');
+      kind = marksSecret(identity);
+    } catch (err) {
+      failure = err;
+    }
+    if (round.current !== mine) return; // closed meanwhile: the next opening asks for the unlock passphrase again
+    if (failure !== null) {
+      showFailure(failure);
+      setStep('unread');
+      return;
+    }
+    setKeyless(kind);
+    setStep('passphrase');
   };
 
   const handleClose = () => {
@@ -160,22 +193,25 @@ export function VaultExportDialog({
     setLoading(true);
     setError(null);
     const stopSlow = startSlowNotice(setSlow, VAULT_EXPORT_SLOW_AFTER_MS);
+    let lockParts: Awaited<ReturnType<typeof import('@/lib/identity/client-store').readFileLockParts>> = null;
     try {
-      const { exportAll, readVaultBook, loadPQKeys, getBeaconKeyRecord, readLinksForVault, exportSuppressionCarry, repairSuppressionOrRefuse } = await import(
+      const { exportAll, readVaultBook, loadPQKeys, getBeaconKeyRecord, readLinksForVault, exportSuppressionCarry, repairSuppressionOrRefuse, readFileLockParts } = await import(
         '@/lib/identity/client-store'
       );
       // A blocked contact missing from the suppression record is added BEFORE the sealed export reads it. If that repair itself fails the export REFUSES: a backup that silently
       // lacks a block is worse than no backup. (An unreadable or absent record is not an error here: the existing left-out notice already covers it.)
       await repairSuppressionOrRefuse(fingerprint);
-      const backup = await exportAll(fingerprint, true, 'defer-book');
+      // For an identity whose keys need the second secret: the envelope and the key that lock a file without keys. Else null, and the file is as before.
+      lockParts = await readFileLockParts(fingerprint);
+      const backup = await exportAll(fingerprint, !lockParts, 'defer-book');
       const { contacts, identityMembers } = await readVaultBook(fingerprint);
       backup.contacts = contacts;
       // The owner's suppression record and removed list go ONLY in this password-sealed vault (never in exportAll's plaintext output); left out when it cannot be read whole.
       const suppression = await exportSuppressionCarry(fingerprint);
-      const pqKeys = await loadPQKeys(fingerprint);
+      const pqKeys = lockParts ? null : await loadPQKeys(fingerprint);
 
       // #588: carry the beacon key record when the identity has one (none exists until trust is first needed, so today this adds nothing).
-      const beaconKey = await getBeaconKeyRecord(fingerprint);
+      const beaconKey = lockParts ? null : await getBeaconKeyRecord(fingerprint);
       // The passes other people issued to this owner ride this passphrase-sealed vault only (never exportAll). An unreadable list is left out and the notice above says so; none held adds nothing.
       // The links (passes both ways, pair keys, second sets) and the mailbox root are read as of one moment; if one cannot be read, none of them goes in. Who waits at the Gate comes with them, as one member of its own.
       const linkMembers = await readLinksForVault(fingerprint);
@@ -218,7 +254,11 @@ export function VaultExportDialog({
         { safeWord: '' },
         backup.vault || null, // the one exportAll read and judged: no second read
       );
-      const packed = await packVault(contents, password);
+      const { v5Body } = await import('@/lib/sync/vault-v5-body');
+      const { packV5 } = await import('@/lib/sync/vault-v5');
+      const packed = lockParts
+        ? await packV5(v5Body(contents), lockParts.envelope, password, lockParts.fileKey)
+        : await packVault(contents, password);
       downloadVault(packed);
       // A new sealed vault backup has just been written, so the "restored from an older backup" reminder is done. This is the ONE place that clears it (restored-from-old-backup.ts):
       // not a button, not the plaintext or legacy export paths. Before onDownloaded, so the screen that looks again finds it gone. A failed clear leaves the reminder, which is shown again.
@@ -229,8 +269,9 @@ export function VaultExportDialog({
       setStep('done');
       onDownloaded?.();
     } catch (err) {
-      setError(vaultExportFailureMessage(err));
+      showFailure(err);
     } finally {
+      lockParts?.fileKey.fill(0);
       stopSlow();
       setLoading(false);
     }
@@ -246,7 +287,7 @@ export function VaultExportDialog({
         fingerprint={fingerprint}
         exportLabel="your full identity vault (.svrnty)"
         onClose={handleClose}
-        onAuthenticated={() => setStep('passphrase')}
+        onAuthenticated={() => void toPassphrase()}
         onSessionLocked={onSessionLocked}
       />
     );
@@ -275,8 +316,8 @@ export function VaultExportDialog({
           </DialogTitle>
           <DialogDescription style={{ color: E.muted }}>
             {step === 'done'
-              ? 'Store the .svrnty file somewhere safe. Restore needs this encryption password (or your recovery code for password-free recovery on v4).'
-              : 'Choose an encryption password (12+ characters). This protects keys, contacts, and trust — remember it for restore. It is not your recovery code.'}
+              ? keyless ? KEYLESS_EXPORT.after : 'Store the .svrnty file somewhere safe. Restore needs this encryption password (or your recovery code for password-free recovery on v4).'
+              : step === 'unread' ? null : keyless ? KEYLESS_EXPORT.before : 'Choose an encryption password (12+ characters). This protects keys, contacts, and trust — remember it for restore. It is not your recovery code.'}
           </DialogDescription>
           <p data-testid="passphrase-loss-notice-backup" style={{ color: E.dim, fontSize: 12, lineHeight: 1.5, margin: '8px 0 0' }}>
             {PASSPHRASE_LOSS_NOTICE_BACKUP}
@@ -342,8 +383,10 @@ export function VaultExportDialog({
             >
               <ShieldCheck className="h-4 w-4" style={{ color: E.accent }} />
               <AlertDescription className="text-sm" style={{ color: E.text }}>
-                Encryption uses the fleet vault packer (Argon2id · AES-256-GCM · v4).
-                Without this encryption password, the daily body of the file cannot open.
+                {keyless ? KEYLESS_EXPORT.sealed : <>
+                  Encryption uses the fleet vault packer (Argon2id · AES-256-GCM · v4).
+                  Without this encryption password, the daily body of the file cannot open.
+                </>}
               </AlertDescription>
             </Alert>
 
@@ -415,8 +458,10 @@ export function VaultExportDialog({
           >
             <Download className="h-4 w-4" style={{ color: E.ok }} />
             <AlertDescription style={{ color: E.text }}>
-              Your encrypted vault downloaded. Remember this encryption password —
-              and keep your recovery code somewhere you&apos;ll still have if you lose it.
+              {keyless ? KEYLESS_EXPORT.done : <>
+                Your encrypted vault downloaded. Remember this encryption password —
+                and keep your recovery code somewhere you&apos;ll still have if you lose it.
+              </>}
             </AlertDescription>
           </Alert>
         )}

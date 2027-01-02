@@ -109,6 +109,7 @@ const REGISTRY: Record<string, string> = {
   PrivateDirRefusedError: 'no screen: the Node adapter (identity/core) only, its message names the folder',
   GiverSetRefused: 'no screen catch: the accept of a giver\'s set turns it into a result reason; a refused message is dropped and nothing is shown',
   LegacyDeviceRefused: "unlock screens: classifyUnlockFailure (reason does-not-open = the screen's own wrong-passphrase line); the set step: LEGACY_DEVICE_COPY.setRefused",
+  FileLockRefused: 'no screen catch: nothing reads a v5 backup file yet (sync/vault-v5.ts); its sentence comes with the restore that does',
   IssuedCodeAcceptRefusedError: 'no screen catch: the joiner accept path classes it as missing/full inside the poll seam',
 };
 function walk(dir: string, out: string[] = []): string[] {
