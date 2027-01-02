@@ -1,3 +1,4 @@
+import { encodeFirst, readFirst, readFirstKeys } from './identity-chain';
 import { ed25519, x25519 } from '@noble/curves/ed25519.js';
 import { equalBytes } from '@noble/curves/utils.js';
 import { expand, extract } from '@noble/hashes/hkdf.js';
@@ -139,5 +140,61 @@ export async function openPgpIdentityKeyFromRaw(
   } finally {
     for (const buffer of buffers) buffer.fill(0);
     privateKey?.clearPrivateParams();
+  }
+}
+
+// These signing keys commit to the lifelong authority, never to a card epoch.
+function deriveAuthorityPubs(prk: Uint8Array) {
+  const seeds: Uint8Array[] = [];
+  function seed(leg: 'ed' | 'dsa') {
+    const bytes = expand(sha256, prk, utf8ToBytes(`svrnty:identity-authority-key:v1:${leg}`), 32);
+    seeds.push(bytes);
+    return bytes;
+  }
+  let dsa: ReturnType<typeof ml_dsa87.keygen> | undefined;
+  try {
+    const ed = ed25519.getPublicKey(seed('ed'));
+    dsa = ml_dsa87.keygen(seed('dsa'));
+    return concatBytes(ed, dsa.publicKey);
+  } finally {
+    dsa?.secretKey.fill(0);
+    for (const bytes of seeds) bytes.fill(0);
+  }
+}
+
+// Derive the root only inside the operation that consumes it.
+export function encodeSeedDocument(masterSecret: Uint8Array, everyday: ReturnType<typeof deriveIdentityKeyMaterial>) {
+  if (!(masterSecret instanceof Uint8Array) || masterSecret.length !== 32) throw new TypeError('Expected a 32-byte master secret');
+  const prk = extract(sha256, masterSecret);
+  const seeds: Uint8Array[] = [];
+  function seed(leg: 'ed' | 'x25519' | 'kem' | 'dsa') {
+    const bytes = expand(sha256, prk, utf8ToBytes(`svrnty:identity-root:v1:${leg}`), leg === 'kem' ? 64 : 32);
+    seeds.push(bytes);
+    return bytes;
+  }
+  let kem: ReturnType<typeof ml_kem1024.keygen> | undefined;
+  let dsa: ReturnType<typeof ml_dsa87.keygen> | undefined;
+  try {
+    const sign = seed('ed');
+    const enc = x25519.getPublicKey(seed('x25519'));
+    kem = ml_kem1024.keygen(seed('kem'));
+    dsa = ml_dsa87.keygen(seed('dsa'));
+    const encoded = encodeFirst({
+      rootKeys: concatBytes(ed25519.getPublicKey(sign), enc, kem.publicKey, dsa.publicKey),
+      rootSecret: { sign, sig: dsa.secretKey },
+      authorityPubs: deriveAuthorityPubs(prk),
+      everydayKeys: concatBytes(everyday.sign.public, everyday.enc.public, everyday.kem.publicKey, everyday.sig.publicKey),
+      everydaySecret: { sign: everyday.sign.secret, sig: everyday.sig.secretKey },
+    });
+    if (!encoded.ok) throw new Error('First identity document refused');
+    const { first, firstKeys } = encoded.value;
+    const parsed = readFirst(first);
+    if (!parsed.ok || !readFirstKeys(firstKeys, parsed.value).ok) throw new Error('First identity document did not verify');
+    return { first, firstKeys };
+  } finally {
+    prk.fill(0);
+    kem?.secretKey.fill(0);
+    dsa?.secretKey.fill(0);
+    for (const bytes of seeds) bytes.fill(0);
   }
 }

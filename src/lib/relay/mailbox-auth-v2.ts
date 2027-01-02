@@ -38,8 +38,8 @@ export const DOMAIN_MAILBOX_OWNER_V2 = 'svrnty:mailbox-owner:v2';
 export const OWNER_AUTH_V2_HEADER = 'x-svrnty-owner-auth-v2';
 export const MAILBOX_ID_V2_PREFIX = 'mbx2_';
 
-export type OwnerOpV2 = 'poll' | 'ack' | 'claim' | 'read';
-const OPS: ReadonlySet<string> = new Set<OwnerOpV2>(['poll', 'ack', 'claim', 'read']);
+export type OwnerOpV2 = 'poll' | 'ack' | 'claim' | 'read' | 'live';
+const OPS: ReadonlySet<string> = new Set<OwnerOpV2>(['poll', 'ack', 'claim', 'read', 'live']);
 
 export const ED_PUB_LEN = 32;
 export const ED_SIG_LEN = 64;
@@ -78,7 +78,7 @@ export function isMailboxIdV2(id: unknown): id is string {
   return typeof id === 'string' && ID_V2.test(id);
 }
 
-// The claim the owner signs: the same shapes as v1 (poll/claim/read bind {mailbox_id, nonce, ts}; ack also binds the exact envelope_ids).
+// The claim the owner signs: the same shapes as v1 (poll/claim/read/live bind {mailbox_id, nonce, ts}; ack also binds the exact envelope_ids).
 function claimJson(op: OwnerOpV2, mailboxId: string, nonce: string, ts: number, envelopeIds?: string[]): string {
   return op === 'ack'
     ? canonicalize({ mailbox_id: mailboxId, envelope_ids: envelopeIds ?? [], nonce, ts })

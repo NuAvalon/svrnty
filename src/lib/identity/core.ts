@@ -110,7 +110,7 @@ export class SoverentityIdentity {
     await this.initialized;
     const masterSecret = generateMasterSecret();
     try {
-      const { publicKey, privateKey, passphrase, fingerprint, pq, keyBundle } = await seedGenesis(masterSecret);
+      const { publicKey, privateKey, passphrase, fingerprint, pq, keyBundle, first, firstKeys } = await seedGenesis(masterSecret);
       // The typed name and email travel inside the encrypted bundle, so a restore from the words and the file gives them back.
       keyBundle.display_name = name;
       keyBundle.display_email = email;
@@ -158,6 +158,9 @@ export class SoverentityIdentity {
       receive.x25519Sec.fill(0);
       receive.mlkem1024Sec.fill(0);
       await this.storeDevice(fingerprint, publicKey, serialized);
+      await writePrivateFile(join(this.storageDir, `${fingerprint}.document`), JSON.stringify({
+        v: 1, first: Buffer.from(first).toString('base64'), firstKeys: Buffer.from(firstKeys).toString('base64'),
+      }));
       await this.storeIdentity(fingerprint, identity);
       return { identity, fingerprint, seedPhrase, shards, vault };
     } finally {

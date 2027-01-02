@@ -1,7 +1,7 @@
 // Both seed routes restore keys only. Contacts and preferences need the vault body.
 import type { DeviceMailboxPublic } from '@/lib/identity/device-mailbox';
 import { seedGenesis } from '@/lib/identity/seed-genesis';
-import { deriveIdentityKeyMaterial } from '@/lib/identity/seed-keys';
+import { deriveIdentityKeyMaterial, encodeSeedDocument } from '@/lib/identity/seed-keys';
 import { mailboxRootFromMasterSecret, MAX_MAILBOX_INDEX } from '@/lib/crypto/mailbox-auth-seed';
 import { equalBytes } from '@noble/curves/utils.js';
 import { readPrivateKey, decryptKey, type PrivateKey } from 'openpgp';
@@ -11,6 +11,9 @@ import { createKeyVault, decryptVault, isLegacyHexPhrase, seedPhraseToMasterSecr
 import { durableFromSeedBundle } from '@/lib/identity/restore-durable';
 import { RELAY_NEUTRAL_USER_ID } from '@/lib/relay/relay-public-key';
 import {
+  type FirstDocument,
+  assertOwnDocumentBeforeRestore,
+  storeOwnDocument,
   storeIdentity,
   storePQKeys,
   renewInstall,
@@ -128,12 +131,14 @@ async function restoreSeed(
   const _ms = seedPhraseToMasterSecret(phrase);
   try {
     let kv: KeyVault;
+    let document: FirstDocument | undefined;
     let bundle: PrivateKeyBundle;
     if (data) {
       kv = extractRecoveryVault(data);
       bundle = await decryptVault(kv, _ms);
     } else {
       const genesis = await seedGenesis(_ms);
+      document = { first: genesis.first, firstKeys: genesis.firstKeys };
       bundle = genesis.keyBundle;
       kv = (await createKeyVault(bundle, 3, 5, genesis.fingerprint, _ms, { createShards: false })).vault;
     }
@@ -176,6 +181,7 @@ async function restoreSeed(
         if (expected.fingerprint !== durable.fingerprint || expected.fingerprint !== fingerprint) {
           throw new RestoreThrow('seed-backup-identity-mismatch', 'Seed and backup identity mismatch');
         }
+        if (!legacy) document = encodeSeedDocument(_ms, expected);
       } finally {
         expected.sign.secret.fill(0);
         expected.enc.secret.fill(0);
@@ -222,6 +228,7 @@ async function restoreSeed(
     // Never write this owner under a different passphrase than the rows already here. This path always re-derives the session,
     // so the typed passphrase is the only one that counts.
     await assertRestoreKeepsOwnerDomain(fingerprint, newPassphrase, 'always-derives');
+    if (document) await assertOwnDocumentBeforeRestore(fingerprint, newPassphrase, document);
 
     const older = await isOlderIdentityHere(fingerprint, _ms);
     const root = mailboxRootFromMasterSecret(_ms, generation);
@@ -229,6 +236,7 @@ async function restoreSeed(
       // An identity from before the seed release may hold a random root (client-store: ensureMailboxAuthRootsOnUnlock). Its contacts write to that mailbox, so the held root stays.
       await assertMailboxRootBeforeRestore(fingerprint, newPassphrase, generation, root, older);
       await initSessionKey(newPassphrase);
+      if (document) await storeOwnDocument(fingerprint, document);
 
       // Keep the current counter and recheck in case another tab inserted a root during unlock.
       const added = await storeMailboxAuthRootFromWords(fingerprint, { root, generation, counter });

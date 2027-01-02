@@ -12,6 +12,7 @@ import { decodeBetaAccessToken, verifyBetaAccessToken, type PinnedIssuer } from 
 import { isJtiRedeemed, recordClaim } from '@/lib/relay/claim-registry';
 import { mailboxConfig } from '@/lib/relay/mailbox-config';
 import { readJsonCapped } from '@/lib/relay/read-body-capped';
+import { endLiveOf } from '@/lib/relay/live-streams';
 
 // Uniform reject — identical for every verify failure (bad token / bad issuer / bad owner-auth /
 // claims-disabled). An attacker can't tell which gate rejected. 200 only on a resolved claim.
@@ -73,6 +74,7 @@ export async function POST(request: Request) {
     // jti can only ever be presented for its own sub's mailbox.) Record + confirm.
     const alreadyJti = isJtiRedeemed(mailboxId, token.jti);
     recordClaim(mailboxId, token.jti);
+    endLiveOf(mailboxId); // a connection from before the claim ends; the app polls and comes back
     return NextResponse.json({ status: 'claimed', idempotent: alreadyJti });
   } catch {
     return reject(); // never throw — a verifier refuses uniformly

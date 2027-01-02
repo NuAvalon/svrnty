@@ -16,6 +16,7 @@ import { logDeposit429 } from '@/lib/relay/deposit-429-log';
 import { readBodyCapped } from '@/lib/relay/read-body-capped';
 import { isValidMailboxId } from '@/lib/relay/mailbox-id';
 import { chargeDepositBudget, depositBudgetRefusal, depositCharge } from '@/lib/relay/deposit-budget';
+import { liveAfterDeposit } from '@/lib/relay/live-streams';
 
 // The uniform deposit ack — identical for every mailbox state (I-4). Never varies on R.
 const UNIFORM_ACK = { status: 'queued' as const };
@@ -75,6 +76,7 @@ export async function POST(request: Request) {
       return NextResponse.json({ error: 'Missing or invalid field.' }, { status: 400 });
     }
     chargeDepositBudget(charge, ip, now);
+    liveAfterDeposit(mailboxId); // after the answer, and the same work whoever is there
     return NextResponse.json(UNIFORM_ACK);
   } catch {
     return NextResponse.json({ error: 'Failed to deposit.' }, { status: 500 });

@@ -494,18 +494,24 @@ test('the answer reader refuses a signed greeting without a document', async () 
   assert.deepEqual(result, { refused: 'bad-signature' });
 });
 
-test('production has no document or wrapper builders in use', () => {
+test('production builds one document, from the recovery words at one place, and carries or wraps none', () => {
+  const encoders: string[] = [];
   function scan(dir: string) {
     for (const e of readdirSync(dir, { withFileTypes: true })) {
       const path = dir + '/' + e.name;
       if (e.isDirectory()) scan(path);
       else if (/\.tsx?$/.test(path) && !/(\.test|-test-kit)\.tsx?$/.test(path)) {
         const source = readFileSync(path, 'utf8').replace(/function (carryFirst|buildCardWrapper|encodeFirst)\(/g, '');
-        assert.doesNotMatch(source, /\b(carryFirst|buildCardWrapper|encodeFirst)\s*\(/, path);
+        assert.doesNotMatch(source, /\b(carryFirst|buildCardWrapper)\s*\(/, path);
+        encoders.push(...[...source.matchAll(/\bencodeFirst\s*\(/g)].map(() => path));
       }
     }
   }
   scan('src');
+  // The one call that is allowed: encodeSeedDocument, where the root keys exist only for as long as the call takes.
+  assert.deepEqual(encoders, ['src/lib/identity/seed-keys.ts']);
+  const maker = readFileSync('src/lib/identity/seed-keys.ts', 'utf8').split('export function encodeSeedDocument(')[1]?.split('\n}\n')[0] ?? '';
+  assert.match(maker, /\bencodeFirst\(/);
 });
 
 test('the identity write compares the list, latch, blocks, manifest and existing book rows', async t => {
