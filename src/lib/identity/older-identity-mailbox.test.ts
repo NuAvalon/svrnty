@@ -32,7 +32,7 @@ async function older() {
   const data = await store.loadIdentity(fp);
   assert.equal(data.seed_derived, true, 'control: today\'s sign-up sets the mark');
   delete data.seed_derived;
-  await store.storeIdentity(fp, data);
+  await store.storeIdentity(fp, data, 'words'); // said outright: a write that only leaves the mark out doesn't take it off
   await dropRoot(fp);
   assert.equal(await store.loadMailboxAuthRoot(fp), null, 'control: no root is held');
   return { ...made, fp };
@@ -143,4 +143,17 @@ test('P8 a root is held but the identity is not stored: a different root is refu
   assert.equal(await store.loadIdentity(fp), null, 'control: the identity is gone');
   store.lockSession();
   await assert.rejects(restoreIdentityFromSeedVault(file, words, PASS, 'lost_locked'), refused);
+});
+
+test('P9 both older marks are gone, but the row says words and a second secret: it is not an older identity, a different root is refused', async () => {
+  const { fp, vault, seedPhrase } = await older();
+  const { file, words } = await olderBackup(fp, vault, seedPhrase);
+  await unlock();
+  const given = await rootHex(fp);
+  assert.ok(given, 'control: a root is held');
+  await store.storeIdentity(fp, await store.loadIdentity(fp), 'words+secret'); // without the mark this very restore goes through: P5
+  store.lockSession();
+  await assert.rejects(restoreIdentityFromSeedVault(file, words, PASS, 'lost_locked'), refused);
+  await store.initSessionKey(PASS);
+  assert.equal(await rootHex(fp), given);
 });

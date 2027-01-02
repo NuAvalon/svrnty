@@ -221,7 +221,7 @@ test('N11 / T4 restore derives the current generation and cannot advance it', ()
   assert.ok(files.length > 500);
   const restore = readFileSync(join(REPO, 'src/components/recovery/seedVaultRestore.ts'), 'utf8');
   assert.match(restore, /const generation = bundle.mailbox_generation \?\? 0;/);
-  assert.match(restore, /mailboxRootFromMasterSecret\(_ms, generation\)/);
+  assert.match(restore, /mailboxRootFromMasterSecret\(_ms, generation, vaultSecret\)/);
   for (const file of files) {
     if (!file.endsWith('/mailbox-auth-seed.ts')) {
       assert.doesNotMatch(readFileSync(file, 'utf8'), /generationAfterPhraseEntry/, file);

@@ -8,7 +8,7 @@ import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync, readdirSync, statSync } from 'node:fs';
 import { join } from 'node:path';
-import { isPQEncapLive, isPQSignLive, isPQWireLive, isBiometricSeamLive, isPSIDiscoveryLive, isPiece2MutualBlockLive, isMutualTrustWireLive, isRelayMigrateLive, isLensDeliveryLive, isPassExchangeLive, isBeaconWireLive, isTrustLinesLive, isKnowLinesLive, isMeetingInviteLive } from './claim-gates';
+import { isPQEncapLive, isPQSignLive, isPQWireLive, isBiometricSeamLive, isPSIDiscoveryLive, isPiece2MutualBlockLive, isMutualTrustWireLive, isRelayMigrateLive, isLensDeliveryLive, isPassExchangeLive, isBeaconWireLive, isTrustLinesLive, isKnowLinesLive, isMeetingInviteLive, isTwoHalfKeysLive } from './claim-gates';
 
 /** Runs fn with the build domain (NEXT_PUBLIC_SVRNTY_DOMAIN) set to `value`, or unset when undefined. */
 function withPsiEnv(value: string | undefined, fn: () => void): void {
@@ -97,6 +97,12 @@ describe('claim-gates — honest until wired (flip WITH the wire, never ahead)',
 
   it('isLensDeliveryLive is FALSE until the lenses-v1.3 wiring + two-identity browser run land (flag-off draft)', () => {
     assert.equal(isLensDeliveryLive(), false);
+  });
+
+  it('isTwoHalfKeysLive is FALSE until the return by the words alone is in, and only the two sign-ups and the refusal of "words, no file" read it', () => {
+    assert.equal(isTwoHalfKeysLive(), false);
+    const readers = readdirSync('src', { recursive: true }).map(String).filter((f) => /\.tsx?$/.test(f) && !/\.test\.tsx?$/.test(f) && readFileSync(`src/${f}`, 'utf8').includes('isTwoHalfKeysLive()')).sort();
+    assert.deepEqual(readers, ['components/recovery/seedVaultRestore.ts', 'lib/claim-gates.ts', 'lib/identity/browser-identity.ts', 'lib/identity/core.ts']);
   });
 
   it('isPassExchangeLive is FALSE until M2, M3 and the two-device M5 run land: the joiner makes no set before then', () => {

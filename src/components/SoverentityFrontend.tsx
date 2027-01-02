@@ -791,6 +791,7 @@ export function SoverentityFrontend({
     if (report.kept + report.skipped > 0) parts.push(formatPlaintextImportReport(report));
     parts.push(...contactsReportLines(report));
     if (report.shardsDropped) parts.push(RESTORE_MESSAGES.piecesRecordNotRestored);
+    if (report.noWayBackByWords) parts.push(RESTORE_MESSAGES.wordsCantBringBack);
     if (report.deviceUnlock === 'file-password') parts.push(RESTORE_MESSAGES.deviceUsesFilePassword);
     if (opts.legacyOpened) parts.push(LEGACY_PASSWORD_METHOD_NOTICE);
     if (parts.length > 0) setPlaintextImportNote(parts.join(' '));
@@ -999,7 +1000,8 @@ export function SoverentityFrontend({
         const restored = await restoreIdentityFromVaultReport(contents, vaultPassphrase);
         // A contact the store refused is skipped, not fatal; the owner is told how many and which (same note as the plain-backup import).
         const skippedNote = formatVaultRestoreReport(restored.contacts, restored.linksInFile, restored.links, restored.gate, isMailboxV2Live() && restored.mailboxRoot !== 'restored' && restored.mailboxRoot !== 'kept');
-        if (skippedNote) setPlaintextImportNote(skippedNote);
+        const restoreNote = [restored.noWayBackByWords ? RESTORE_MESSAGES.wordsCantBringBack : null, skippedNote].filter(Boolean).join(' ');
+        if (restoreNote) setPlaintextImportNote(restoreNote);
 
         // An older-format file: leave the owner's reminder to make a new backup (a sealed marker; restored-from-old-backup.ts has the rules, including "only when the restore stored a
         // recovery vault"). The restore above has stored that vault and opened the session key, so the write can seal. It is written BEFORE the identity is set, because setting the identity mounts the Identity tab, whose notice reads the marker once on mount;

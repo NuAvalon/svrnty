@@ -225,7 +225,7 @@ test('L11 an older identity: an old file gets its first mailbox at unlock AND th
   const { me } = await linked();
   const d = await store.loadIdentity(me);
   delete d.seed_derived;
-  await store.storeIdentity(me, d);
+  await store.storeIdentity(me, d, 'words');
   const strip = (extra: (k: Record<string, unknown>) => void) => (k: Record<string, unknown>) => { const root = k.mailbox_auth; delete k.links; delete k.mailbox_auth; delete k.gate_outbound; k.root = root; extra(k); delete k.root; };
   const old = await backup(me, strip(() => undefined));
   const lost: Array<[string, VaultContents]> = [
@@ -356,7 +356,7 @@ async function onAnotherRoot() {
   const { me, bea, cal } = await linked();
   const d = await store.loadIdentity(me);
   delete d.seed_derived;
-  await store.storeIdentity(me, d);
+  await store.storeIdentity(me, d, 'words');
   const root = await rootOf(me);
   const newer = await backup(me);
   const old = await backup(me, (k) => { delete k.links; delete k.gate_outbound; delete k.mailbox_auth; });
@@ -407,6 +407,18 @@ test('L24 an identity record here that cannot be read: the file alone does not d
   assert.deepEqual([r.links.state, r.mailboxRoot, await rootOf(me)], ['other-mailbox', 'refused', fresh]);
 });
 
+test('L25 the mark of a second secret says the same as the seed mark: the held root stays, whether the row or the file carries it', async () => {
+  for (const where of ['row', 'file']) {
+    const { me, fresh, newer } = await onAnotherRoot();
+    const d = await store.loadIdentity(me);
+    assert.equal(d.seed_derived, undefined, 'control: the seed mark is gone');
+    await store.storeIdentity(me, d, where === 'row' ? 'words+secret' : 'words');
+    const file = where === 'row' ? newer : { ...newer, identity: { ...newer.identity, keys_from: 'words+secret' } } as VaultContents;
+    const r = await restoreIdentityFromVaultReport(file, PASS);
+    assert.deepEqual([r.links.state, r.mailboxRoot, await rootOf(me)], ['other-mailbox', 'refused', fresh], where);
+  }
+});
+
 test('L22 the replaced root and the links are ONE commit: when it fails, both stay as they were', async () => {
   const { me, fresh, newer } = await onAnotherRoot();
   const put = IDBObjectStore.prototype.put;
@@ -445,6 +457,20 @@ test('L13 a restore is recent for exactly the relay\'s hold, never without a res
   assert.deepEqual([await store.restoreIsRecent(me, end - 1), await store.restoreIsRecent(me, end)], [true, false]);
   store.lockSession();
   assert.equal(await store.restoreIsRecent(me, end), true);
+});
+
+test('L26 words-only identity, a file without the seed mark brought in twice: the mark stays on the row, and so does the held root', async () => {
+  const { me } = await linked();
+  const file = await backup(me);
+  delete (file.identity as { seed_derived?: unknown }).seed_derived;
+  for (const key of ['gate_passes', 'gate_outbound', 'pair_keys', 'second_sets']) await dropRow('settings', `${key}:${me}`);
+  await dropRow('mailbox_auth', me);
+  await store.storeMailboxAuthRoot(me, { generation: 1, counter: 0, root: new Uint8Array(32).fill(7) });
+  assert.equal((await store.loadIdentity(me)).seed_derived, true, 'control: the row has the seed mark');
+  for (const round of ['first', 'second']) {
+    const r = await restoreIdentityFromVaultReport(structuredClone(file), PASS);
+    assert.deepEqual([r.mailboxRoot, await rootOf(me), (await store.loadIdentity(me)).seed_derived], ['refused', hex('07', 32), true], round);
+  }
 });
 
 const P = hex('0a', 32);

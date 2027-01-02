@@ -161,7 +161,7 @@ export function VaultExportDialog({
     setError(null);
     const stopSlow = startSlowNotice(setSlow, VAULT_EXPORT_SLOW_AFTER_MS);
     try {
-      const { exportAll, readVaultBook, loadPQKeys, loadVault, getBeaconKeyRecord, readLinksForVault, exportSuppressionCarry, repairSuppressionOrRefuse } = await import(
+      const { exportAll, readVaultBook, loadPQKeys, getBeaconKeyRecord, readLinksForVault, exportSuppressionCarry, repairSuppressionOrRefuse } = await import(
         '@/lib/identity/client-store'
       );
       // A blocked contact missing from the suppression record is added BEFORE the sealed export reads it. If that repair itself fails the export REFUSES: a backup that silently
@@ -173,7 +173,6 @@ export function VaultExportDialog({
       // The owner's suppression record and removed list go ONLY in this password-sealed vault (never in exportAll's plaintext output); left out when it cannot be read whole.
       const suppression = await exportSuppressionCarry(fingerprint);
       const pqKeys = await loadPQKeys(fingerprint);
-      const vaultData = await loadVault(fingerprint);
 
       // #588: carry the beacon key record when the identity has one (none exists until trust is first needed, so today this adds nothing).
       const beaconKey = await getBeaconKeyRecord(fingerprint);
@@ -217,7 +216,7 @@ export function VaultExportDialog({
         vaultKeys,
         trustGraph as any,
         { safeWord: '' },
-        vaultData || null,
+        backup.vault || null, // the one exportAll read and judged: no second read
       );
       const packed = await packVault(contents, password);
       downloadVault(packed);

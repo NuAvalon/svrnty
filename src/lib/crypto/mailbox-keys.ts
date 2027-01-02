@@ -19,6 +19,7 @@ import { extract, expand } from '@noble/hashes/hkdf.js';
 import { sha256 } from '@noble/hashes/sha2.js';
 import { bytesToHex, hexToBytes, utf8ToBytes } from '@noble/hashes/utils.js';
 import { generateKEMKeypair } from './pq.js';
+import { saltFromVaultSecret } from './vault-secret';
 import {
   deriveMailboxFp,
   type MailboxPublicKeys,
@@ -37,16 +38,18 @@ export interface MailboxKeypair {
   mlkem1024Sec: Uint8Array; // 3168 (dk)
 }
 
-/** Device receive keys only. Pairwise and PSI mailboxes still use independent random keys. */
-export function deriveDeviceMailboxKeypair(ms: Uint8Array, epoch: number): MailboxKeypair {
+/** Device receive keys only. Pairwise and PSI mailboxes still use independent random keys. With a vault secret the words alone don't make them. */
+export function deriveDeviceMailboxKeypair(ms: Uint8Array, epoch: number, vaultSecret?: Uint8Array): MailboxKeypair {
   if (!(ms instanceof Uint8Array) || ms.length !== 32) throw new TypeError('Invalid master secret');
   if (!Number.isInteger(epoch) || epoch < 0 || epoch >= 2 ** 32) throw new RangeError('Invalid mailbox epoch');
-  const prk = extract(sha256, ms);
+  const salt = saltFromVaultSecret(vaultSecret);
+  const version = salt ? 'v2' : 'v1';
+  const prk = extract(sha256, ms, salt);
   let x: Uint8Array | undefined;
   let seed: Uint8Array | undefined;
   try {
-    x = expand(sha256, prk, utf8ToBytes(`svrnty:mailbox-enc:v1:epoch-${epoch}:x25519`), 32);
-    seed = expand(sha256, prk, utf8ToBytes(`svrnty:mailbox-enc:v1:epoch-${epoch}:mlkem`), 64);
+    x = expand(sha256, prk, utf8ToBytes(`svrnty:mailbox-enc:${version}:epoch-${epoch}:x25519`), 32);
+    seed = expand(sha256, prk, utf8ToBytes(`svrnty:mailbox-enc:${version}:epoch-${epoch}:mlkem`), 64);
     const x25519Pub = x25519.getPublicKey(x);
     const kem = ml_kem1024.keygen(seed);
     return { x25519Pub, x25519Sec: x.slice(), mlkem1024Pub: kem.publicKey, mlkem1024Sec: kem.secretKey };

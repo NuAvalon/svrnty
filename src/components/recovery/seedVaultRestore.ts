@@ -2,6 +2,9 @@
 import type { DeviceMailboxPublic } from '@/lib/identity/device-mailbox';
 import { seedGenesis } from '@/lib/identity/seed-genesis';
 import { deriveIdentityKeyMaterial, encodeSeedDocument } from '@/lib/identity/seed-keys';
+import { madeFromWords, WORDS_AND_SECRET } from '@/lib/identity/keys-from';
+import { vaultSecretOf } from '@/lib/crypto/vault-secret';
+import { isTwoHalfKeysLive } from '@/lib/claim-gates';
 import { mailboxRootFromMasterSecret, MAX_MAILBOX_INDEX } from '@/lib/crypto/mailbox-auth-seed';
 import { equalBytes } from '@noble/curves/utils.js';
 import { readPrivateKey, decryptKey, type PrivateKey } from 'openpgp';
@@ -85,13 +88,13 @@ export class NeedsBackupFile extends Error {
  * stored, readable and without the seed mark, and the words do not derive this very fingerprint. Not stored or unreadable is "no": a different mailbox root is then refused.
  */
 async function isOlderIdentityHere(fingerprint: string, masterSecret: Uint8Array): Promise<boolean> {
-  let stored: { seed_derived?: unknown } | null;
+  let stored: object | null;
   try {
     stored = await loadIdentity(fingerprint);
   } catch {
     return false;
   }
-  if (!stored || stored.seed_derived) return false;
+  if (!stored || madeFromWords(stored)) return false;
   const m = deriveIdentityKeyMaterial(masterSecret, 0);
   try {
     return m.fingerprint !== fingerprint;
@@ -103,21 +106,22 @@ async function isOlderIdentityHere(fingerprint: string, masterSecret: Uint8Array
   }
 }
 
+/** `twoHalfKeys`: the switch, handed in by tests. */
 export async function restoreIdentityFromSeed(
-  phrase: string, newPassphrase: string, answer: RecoveryAnswer,
+  phrase: string, newPassphrase: string, answer: RecoveryAnswer, twoHalfKeys: boolean = isTwoHalfKeysLive(),
 ): Promise<SeedVaultRestoreResult> {
-  return restoreSeed(null, phrase, newPassphrase, answer);
+  return restoreSeed(null, phrase, newPassphrase, answer, twoHalfKeys);
 }
 
 export async function restoreIdentityFromSeedVault(
   data: ArrayBuffer, phrase: string, newPassphrase: string, answer: RecoveryAnswer,
 ): Promise<SeedVaultRestoreResult> {
   if (!(data instanceof ArrayBuffer)) throw new NeedsBackupFile();
-  return restoreSeed(data, phrase, newPassphrase, answer);
+  return restoreSeed(data, phrase, newPassphrase, answer, false); // reading a file with the second secret isn't switched
 }
 
 async function restoreSeed(
-  data: ArrayBuffer | null, phrase: string, newPassphrase: string, answer: RecoveryAnswer,
+  data: ArrayBuffer | null, phrase: string, newPassphrase: string, answer: RecoveryAnswer, twoHalfKeys: boolean,
 ): Promise<SeedVaultRestoreResult> {
   // Generation zero is also held by the stolen phone. Never reuse it for an
   // unlocked or uncertain loss. Until part B that case needs a new identity.
@@ -126,8 +130,10 @@ async function restoreSeed(
     throw new Error('Set a device passphrase (at least 12 characters) to protect your recovered keys at rest.');
   }
   const legacy = isLegacyHexPhrase(phrase);
-  if (!data && legacy) throw new NeedsBackupFile();
+  // The words can't tell whether their identity has a second secret. Alone they would quietly make OTHER keys, so with such identities about they are not enough.
+  if (!data && (legacy || twoHalfKeys)) throw new NeedsBackupFile();
   let unlocked: PrivateKey | undefined;
+  let vaultSecret: Uint8Array | undefined;
   const _ms = seedPhraseToMasterSecret(phrase);
   try {
     let kv: KeyVault;
@@ -136,6 +142,8 @@ async function restoreSeed(
     if (data) {
       kv = extractRecoveryVault(data);
       bundle = await decryptVault(kv, _ms);
+      // Only the words can seal the bundle, so it decides what the keys are made from; never a row, never the file's identity.
+      vaultSecret = vaultSecretOf(bundle);
     } else {
       const genesis = await seedGenesis(_ms);
       document = { first: genesis.first, firstKeys: genesis.firstKeys };
@@ -174,9 +182,9 @@ async function restoreSeed(
     });
 
     const durable = durableFromSeedBundle(bundle, fingerprint);
-    const derived = bundle.seed_derived === true || !legacy;
+    const derived = bundle.seed_derived === true || !legacy || vaultSecret !== undefined;
     if (data && derived) {
-      const expected = deriveIdentityKeyMaterial(_ms, 0);
+      const expected = deriveIdentityKeyMaterial(_ms, 0, vaultSecret);
       try {
         if (expected.fingerprint !== durable.fingerprint || expected.fingerprint !== fingerprint) {
           throw new RestoreThrow('seed-backup-identity-mismatch', 'Seed and backup identity mismatch');
@@ -230,8 +238,9 @@ async function restoreSeed(
     await assertRestoreKeepsOwnerDomain(fingerprint, newPassphrase, 'always-derives');
     if (document) await assertOwnDocumentBeforeRestore(fingerprint, newPassphrase, document);
 
-    const older = await isOlderIdentityHere(fingerprint, _ms);
-    const root = mailboxRootFromMasterSecret(_ms, generation);
+    // An identity with a second secret is never an older one, whatever a file did to the row's marks: the words alone never give its fingerprint.
+    const older = vaultSecret ? false : await isOlderIdentityHere(fingerprint, _ms);
+    const root = mailboxRootFromMasterSecret(_ms, generation, vaultSecret);
     try {
       // An identity from before the seed release may hold a random root (client-store: ensureMailboxAuthRootsOnUnlock). Its contacts write to that mailbox, so the held root stays.
       await assertMailboxRootBeforeRestore(fingerprint, newPassphrase, generation, root, older);
@@ -253,7 +262,7 @@ async function restoreSeed(
     } finally {
       root.fill(0);
     }
-    if (derived) identity.device_mailbox = await initDeviceMailboxAtGenesis(fingerprint, _ms);
+    if (derived) identity.device_mailbox = await initDeviceMailboxAtGenesis(fingerprint, _ms, vaultSecret);
     await renewInstall(fingerprint);
     await storePQKeys(fingerprint, {
       signing: { algorithm: 'ML-DSA-87', publicKey: post_quantum.sig_public_key, secretKey: bundle.pq_signing_secret_key },
@@ -261,7 +270,7 @@ async function restoreSeed(
     });
     await storeKey(fingerprint, bundle.classical_private_key, bundle.classical_passphrase);
     await storeVault(fingerprint, kv);
-    await storeIdentity(fingerprint, identity);
+    await storeIdentity(fingerprint, identity, vaultSecret ? WORDS_AND_SECRET : 'words');
     // R2a: a seed-only restore does not carry the delivery-receipt choice, so it is UNKNOWN here: the owner is asked once and no receipts go out until they answer.
     await markDeliveryDefaultUnknown(fingerprint);
     await setActiveFingerprint(fingerprint);
@@ -269,6 +278,7 @@ async function restoreSeed(
     return { identity, fingerprint, pqSecretsRecovered: true };
   } finally {
     _ms.fill(0);
+    vaultSecret?.fill(0);
     // OpenPGP.js 6.1.1 provides this on PrivateKey but omits it from the declarations.
     (unlocked as (PrivateKey & { clearPrivateParams(): void }) | undefined)?.clearPrivateParams();
   }

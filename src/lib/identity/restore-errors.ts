@@ -94,8 +94,10 @@ export const RESTORE_MESSAGES = Object.freeze({
   stoppedNothingSaved: 'The restore stopped before any of your data was saved. Run the restore again with the same file.',
   mayHaveBeenSaved: 'Part of it may have been saved on this device. Run the restore again with the same file.',
   keyOnlyRestored: "Your identity key is saved on this device. This file doesn't hold your profile or contacts. To bring those back, restore a full backup file.",
-  // The file restored, but its recovery-pieces record was not a usable set and was left out (copy ledger row 262). Never a suggestion to give new pieces: a new set from the same key does not cancel the old one.
-  piecesRecordNotRestored: "Your identity was restored, but this backup's record of your recovery pieces was damaged and wasn't restored. This device doesn't know who holds your pieces. If you have another copy of the backup, restoring it may bring that record back.",
+  // The file restored, but its recovery-pieces record was left out: not a usable set, or not of the recovery secret whose envelope this device holds (copy ledger row 262). Never a suggestion to give new pieces: a new set from the same key does not cancel the old one.
+  piecesRecordNotRestored: "Your identity was restored, but this backup's record of your recovery pieces couldn't be used on this device and wasn't restored. This device doesn't know who holds your pieces. If you have another copy of the backup, restoring it may bring that record back.",
+  // The keys need the words AND a second secret, and neither this phone nor the file has the envelope that holds it. Never advice about an older file.
+  wordsCantBringBack: "Restored with your password. This file doesn't hold the part your recovery words open, so your words can't bring this identity back from this file. This phone can't make a new backup either.",
   unsupportedFormat: "This backup uses a format this version of the app can't read.",
   unrecognizedFormat: "This app can't open this file. It isn't a backup it recognizes.",
   // The key file's checks (copy ledger row 393). Both refusals come before any write.

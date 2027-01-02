@@ -105,6 +105,7 @@ import {
 import { deriveKeyArgon2idOffThread } from '../crypto/kdf-offthread';
 import type { TrustGraph } from '../trust/types';
 import type { KeyVault } from '../crypto/recovery';
+import { isKeyVaultLike } from '../crypto/recovery-envelope';
 
 // --- Magic bytes ---
 const MAGIC_V4 = new Uint8Array([0x53, 0x56, 0x52, 0x4e, 0x54, 0x59, 0x00, 0x04]); // "SVRNTY\0\4"
@@ -321,21 +322,6 @@ function readUint32BE(buf: Uint8Array, offset: number): number {
 /** Read the big-endian uint32 header length that follows the magic. */
 function readHeaderLen(bytes: Uint8Array): number {
   return readUint32BE(bytes, MAGIC_LEN);
-}
-
-/**
- * Defensive shape check for the recovery envelope — the untrusted parse surface
- * of extractRecoveryVault. A real KeyVault (recovery.ts) carries these string
- * fields; decryptVault still does the real authentication (GCM + master hash).
- */
-function isKeyVaultLike(x: unknown): x is KeyVault {
-  if (typeof x !== 'object' || x === null) return false;
-  const v = x as Record<string, unknown>;
-  return (
-    typeof v.encrypted_keys === 'string' &&
-    typeof v.iv === 'string' &&
-    typeof v.master_secret_hash === 'string'
-  );
 }
 
 /**

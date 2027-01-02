@@ -170,7 +170,7 @@ test('S6 only phrase recovery can rederive a root, never the unlock healer or a 
   assert.doesNotMatch(vault, /mailboxRootFromMasterSecret|mailbox-auth-seed|mailbox-auth-mint|storeMailboxAuthRoot/, 'the vault restore derives and mints nothing');
   assert.match(vault, /links\.state === 'restored' \? await restoreCarriedMailboxRoot\(fp, carriedKeys\?\.mailbox_auth, madeAt\)/, 'the root only with the links');
   assert.equal((store.match(/\brestoreCarriedMailboxRoot\(/g) ?? []).length, 2, 'its definition and that one call');
-  assert.match(read('src/components/recovery/seedVaultRestore.ts'), /mailboxRootFromMasterSecret\(_ms, generation\)/, 'the phrase restore');
+  assert.match(read('src/components/recovery/seedVaultRestore.ts'), /mailboxRootFromMasterSecret\(_ms, generation, vaultSecret\)/, 'the phrase restore');
   const bi = browserIdentity();
   for (const m of ['importSovereignBackup', 'importEncryptedBackup']) assert.doesNotMatch(methodBody(bi, m), FORBID, `browser-identity.ts ${m}`);
 });
@@ -181,15 +181,15 @@ test('S8a the genesis code derives BEFORE the master secret is zeroed, as an unc
   const src = browserIdentity();
   const code = noComments(methodBody(src, 'commitIdentity'));
   const mintAt = code.indexOf('await mintMailboxAuth(masterSecret');
-  const deviceAt = code.indexOf('await initDeviceMailboxAtGenesis(fingerprint, masterSecret)');
+  const deviceAt = code.indexOf('await initDeviceMailboxAtGenesis(fingerprint, masterSecret, vaultSecret)');
   const wipeAt = code.indexOf('wipe(pending);');
   assert.ok(mintAt >= 0 && mintAt < deviceAt && deviceAt < wipeAt, 'both mailboxes derive before wipe');
-  assert.match(code, /await storePQKeys\(fingerprint, pq\);\s*await mintMailboxAuth\(masterSecret,[^;]+;\s*identity\.device_mailbox = await initDeviceMailboxAtGenesis/);
+  assert.match(code, /pending\.saved = 'maybe';\s*const minted = await mintMailboxAuth\(masterSecret,[^;]+;\s*if \(vaultSecret && minted !== 'rooted'\) throw [^;]+;\s*await storeKey\(fingerprint, privateKey, passphrase\);\s*await storePQKeys\(fingerprint, pq\);\s*identity\.device_mailbox = await initDeviceMailboxAtGenesis/);
   assert.doesNotMatch(code, /masterSecret\.fill\(/);
   assert.equal(code.match(/wipe\(pending\)/g)?.length, 1);
   assert.match(code, /\} finally \{\s*wipe\(pending\);\s*\}/);
-  assert.match(noComments(fnBody(src, 'function wipe(')), /\{\s*pending\.masterSecret\.fill\(0\);\s*pending\.keyBytes\.fill\(0\);/);
-  assert.match(code, /mintMailboxAuth\(masterSecret,\s*\(rec\) => storeMailboxAuthRoot\(fingerprint, rec\)\)/, 'the persist step is the create-if-absent store function');
+  assert.match(noComments(fnBody(src, 'function wipe(')), /\{\s*pending\.masterSecret\.fill\(0\);\s*pending\.vaultSecret\?\.fill\(0\);\s*pending\.keyBytes\.fill\(0\);/);
+  assert.match(code, /mintMailboxAuth\(masterSecret,\s*\(rec\) => storeMailboxAuthRoot\(fingerprint, rec\), vaultSecret\)/, 'the persist step is the create-if-absent store function');
   assert.doesNotMatch(src, /identity\.\w+\s*=\s*await mintMailboxAuth/, 'the "no mailbox root" state is the loader\'s typed result, never a field on the identity wrapper (it is exported and feeds the card)');
 });
 
@@ -212,18 +212,18 @@ test('S13 preparation wipes on failure, commit and core wipe in finally around a
     assert.ok(open, `${file}: the try opens IMMEDIATELY after the statement that creates the master secret (no statement, and so no throw, between them)`);
     const tryAt = open.index + open[0].length;
     const fin = preparing
-      ? /\} catch \(error\) \{\s*masterSecret\.fill\(0\);\s*throw error;\s*\}/.exec(code)
-      : /\} finally \{\s*masterSecret\.fill\(0\);\s*\}/.exec(code);
+      ? /\} catch \(error\) \{\s*masterSecret\.fill\(0\);\s*vaultSecret\?\.fill\(0\);\s*throw error;\s*\}/.exec(code)
+      : /\} finally \{\s*masterSecret\.fill\(0\);\s*vaultSecret\?\.fill\(0\);\s*\}/.exec(code);
     assert.ok(fin, 'unconditional wipe on failed preparation or core exit');
     assert.ok(fin.index > tryAt, `${file}: the cleanup closes the try that was opened above`);
     const body = code.slice(tryAt, fin.index);
     assert.doesNotMatch(body, /\bcatch\s*\{|\bfinally\b/, `${file}: no catch (it could swallow a failure), no inner finally`);
-    assert.ok(body.includes('await seedGenesis(masterSecret)'));
-    assert.ok(body.indexOf('await seedGenesis(masterSecret)') < body.indexOf('await createKeyVault('));
+    assert.ok(body.includes('await seedGenesis(masterSecret, vaultSecret)'));
+    assert.ok(body.indexOf('await seedGenesis(masterSecret, vaultSecret)') < body.indexOf('await createKeyVault('));
     assert.match(body, /await createKeyVault\(\s*keyBundle, threshold, totalShares, fingerprint, masterSecret, \{ createShards: false \}/);
     assert.doesNotMatch(body, /storeShards\(/);
     assert.equal(body.match(/\breturn\b/g)?.length, 1);
-    assert.doesNotMatch(body, /masterSecret\.fill\(|wipe\(/);
+    assert.doesNotMatch(body, /Secret\??\.fill\(|wipe\(/);
     if (preparing) {
       assert.match(body, /return \{[^;]*vault, masterSecret, state: 'pending'/);
       assert.doesNotMatch(body, /mintMailboxAuth|initDeviceMailboxAtGenesis|storeVault/);

@@ -60,7 +60,7 @@ test('importPlaintextContacts: a re-run adds nothing twice (multiset for keyless
 
 test('storeIdentity: writing the same identity again keeps the row\'s created_at', () => {
   const s = body('export async function storeIdentity(', 'export async function loadIdentity(');
-  assert.match(s, /data\.created_at \|\| existing\?\.created_at \|\| new Date\(\)\.toISOString\(\)/);
+  assert.match(s, /data\.created_at \|\| here\?\.created_at \|\| new Date\(\)\.toISOString\(\)/);
 });
 
 test('importPlaintextContacts: only a row addContact REFUSED is skipped; a failed write stops the restore (so the same file can be run again)', () => {
