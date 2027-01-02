@@ -8,6 +8,7 @@
 //   - Every sentence is a constant. Nothing from the file is ever rendered as text, including the owner it names.
 // Run: npx tsx --test src/lib/contacts/sealed-book-import.test.ts
 import { openWithPassword } from '@/lib/crypto/password-envelope';
+import { Argon2StartTimeout } from '@/lib/crypto/kdf-offthread';
 import { RESTORE_MESSAGES } from '@/lib/identity/restore-errors';
 import { dbUpgradeBlockedMessage } from '@/lib/db-upgrade-blocked';
 import { MAX_FILE_CHARS } from './book-import';
@@ -18,6 +19,8 @@ export const SEALED_BOOK_MESSAGES = Object.freeze({
   alwaysUnverified: 'Imported contacts start as unverified until you verify each one.',
   malformed: "This app can't read this file as a contacts export.",
   tooLarge: 'This file is too large to import. Nothing was added.',
+  /** The worker that makes the key from the password never started, so nothing of the file was read. Opening the app again makes a fresh request for it. */
+  notStarted: "Nothing was imported. The part of the app that opens the file didn't start. Close the app, open it again, and try once more.",
   differentOwner: 'These contacts were exported by a different identity.',
   /** Contacts the file carries without all of their keys (no public key, or no post-quantum keys, so they can never bind). n is a count, never a value from the file. */
   missingKeys: (n: number): string => (n === 1
@@ -25,7 +28,7 @@ export const SEALED_BOOK_MESSAGES = Object.freeze({
     : `${n} contacts were exported without all of their keys, so they can't be added. Ask each person to share their contact again.`),
 });
 
-export type SealedBookFailure = 'wrong-password' | 'malformed' | 'too-large';
+export type SealedBookFailure = 'wrong-password' | 'malformed' | 'too-large' | 'not-started';
 
 /** Why a sealed contacts file did not open. The screen maps `code` to a sentence; the error's own text is never shown. */
 export class SealedBookRefused extends Error {
@@ -72,6 +75,7 @@ export async function openSealedBook(
   } catch (e) {
     // By the envelope's own code, never by its text: only a failed password check is a wrong password.
     if ((e as { code?: unknown } | null)?.code === 'wrong-password') throw new SealedBookRefused('wrong-password');
+    if (e instanceof Argon2StartTimeout) throw new SealedBookRefused('not-started'); // says nothing about the file
     throw new SealedBookRefused('malformed');
   }
   if (plain.length > maxChars * 4) throw new SealedBookRefused('too-large'); // UTF-8 is at most 4 bytes a character: over this, the text cannot be under the cap
@@ -102,6 +106,7 @@ export function sealedFailureMessage(err: unknown): string {
   const code = err instanceof SealedBookRefused ? err.code : null;
   if (code === 'wrong-password') return RESTORE_MESSAGES.wrongPassword;
   if (code === 'too-large') return SEALED_BOOK_MESSAGES.tooLarge;
+  if (code === 'not-started') return SEALED_BOOK_MESSAGES.notStarted;
   return SEALED_BOOK_MESSAGES.malformed;
 }
 
